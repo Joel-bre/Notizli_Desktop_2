@@ -31,6 +31,10 @@ pub struct StateView {
     ask_on_calls: bool,
     echo_cancellation: bool,
     open_at_login: bool,
+    /// "cloud" or "device", and "any" or "swiss-german".
+    transcribe_on: String,
+    language: String,
+    local: crate::local::LocalView,
     /// A downloaded update's version, ready to install.
     update_ready: Option<String>,
     recording: Option<RecordingView>,
@@ -66,6 +70,8 @@ pub struct UnsentView {
     status: Status,
     last_error: Option<String>,
     recovered: bool,
+    /// Transcribed on this computer; only the text is sent.
+    on_device: bool,
 }
 
 #[derive(Serialize)]
@@ -117,6 +123,9 @@ pub fn get_state(app: AppHandle, state: State<'_, AppState>) -> StateView {
         ask_on_calls: settings.ask_on_calls,
         echo_cancellation: settings.echo_cancellation,
         open_at_login: settings.open_at_login.unwrap_or(false),
+        transcribe_on: settings.transcribe_on.clone(),
+        language: settings.language.clone(),
+        local: crate::local::view(&state),
         update_ready: crate::updates::ready(&app),
         recording,
         unsent: state
@@ -125,6 +134,7 @@ pub fn get_state(app: AppHandle, state: State<'_, AppState>) -> StateView {
             .into_iter()
             .filter(|m| m.status != Status::Recording)
             .map(|m| UnsentView {
+                on_device: m.on_device(),
                 id: m.id,
                 title: m.title,
                 started_at: m.started_at,
@@ -364,6 +374,18 @@ async fn start(app: AppHandle, title: Option<String>, pick: Option<(String, Opti
     }
     let title = title.map(|t| t.trim().chars().take(200).collect::<String>()).filter(|t| !t.is_empty()).unwrap_or_else(default_title);
     let mut meta = state.store.create(&title, time::OffsetDateTime::now_utc()).map_err(|e| format!("Can't save recordings: {e}"))?;
+    // Where this recording is transcribed is fixed now, so a recording made
+    // for "On this computer" never goes to the cloud, even after a crash.
+    {
+        let s = state.settings.lock().unwrap();
+        if s.transcribe_on == "device" {
+            meta.transcribe = Some("device".into());
+            meta.language = Some(s.language.clone());
+        }
+    }
+    let _ = state.store.save(&meta);
+    // A transcription running now would take processor time from the recording.
+    state.local.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
     let labels = Arc::new(Mutex::new(Labels::default()));
     let (ev_app, ev_labels) = (app.clone(), labels.clone());
     let events = Arc::new(move |e: RecorderEvent| {
@@ -531,6 +553,37 @@ pub fn set_echo_cancellation(app: AppHandle, state: State<'_, AppState>, on: boo
     changed(&app);
 }
 
+/// "On this computer" / "Notizli cloud (EU)" and the language; applies from
+/// the next recording. Swiss German is on this computer only. Choosing this
+/// computer starts the model download.
+#[tauri::command]
+pub fn set_transcription(app: AppHandle, state: State<'_, AppState>, on: String, language: String) {
+    let language = if language == "swiss-german" { "swiss-german" } else { "any" }.to_string();
+    let on = if on == "device" || language == "swiss-german" { "device" } else { "cloud" }.to_string();
+    log::info!("transcription: {on}, {language}");
+    state.update_settings(|s| {
+        s.transcribe_on = on.clone();
+        s.language = language.clone();
+    });
+    if on == "device" {
+        let app2 = app.clone();
+        let lang = crate::local::language(Some(&language));
+        tauri::async_runtime::spawn(async move {
+            let _ = crate::local::download(&app2, lang).await;
+        });
+    }
+    changed(&app);
+}
+
+/// "Try again" after a failed model download.
+#[tauri::command]
+pub fn download_models(app: AppHandle, state: State<'_, AppState>) {
+    let lang = crate::local::language(Some(state.settings.lock().unwrap().language.as_str()));
+    tauri::async_runtime::spawn(async move {
+        let _ = crate::local::download(&app, lang).await;
+    });
+}
+
 #[tauri::command]
 pub fn set_open_at_login(app: AppHandle, on: bool) -> Res<()> {
     apply_open_at_login(&app, on)?;
@@ -679,6 +732,9 @@ pub fn open_diagnostics(app: AppHandle, state: State<'_, AppState>) -> Res<()> {
 pub fn discard_unsent(app: AppHandle, state: State<'_, AppState>, id: String) -> Res<()> {
     if state.upload.current.lock().unwrap().as_deref() == Some(id.as_str()) {
         return Err("This recording is uploading right now.".into());
+    }
+    if state.local.working.lock().unwrap().as_ref().is_some_and(|(w, _)| *w == id) {
+        return Err("This recording is being transcribed right now.".into());
     }
     state.store.discard(&id).map_err(|e| e.to_string())?;
     changed(&app);

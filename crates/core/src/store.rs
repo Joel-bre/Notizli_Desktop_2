@@ -59,6 +59,19 @@ pub struct Meta {
     /// recording; never uploaded.
     #[serde(default)]
     pub calendar_line: Option<String>,
+    /// "device": transcribed on this computer, only the text is sent; None or
+    /// "cloud": the audio is uploaded. Fixed when the recording starts.
+    #[serde(default)]
+    pub transcribe: Option<String>,
+    /// "any" or "swiss-german".
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+impl Meta {
+    pub fn on_device(&self) -> bool {
+        self.transcribe.as_deref() == Some("device")
+    }
 }
 
 pub struct Store {
@@ -100,6 +113,11 @@ impl Store {
         self.unsent.join(format!("{id}.health.json"))
     }
 
+    /// The text made on this computer, kept until the server accepted it.
+    pub fn transcript_path(&self, id: &str) -> PathBuf {
+        self.unsent.join(format!("{id}.transcript.json"))
+    }
+
     /// Reserve a new recording (status Recording) and return its metadata.
     pub fn create(&self, title: &str, started: OffsetDateTime) -> io::Result<Meta> {
         let stamp = started.to_offset(time::UtcOffset::UTC);
@@ -133,6 +151,8 @@ impl Store {
             recovered: false,
             calendar_ref: None,
             calendar_line: None,
+            transcribe: None,
+            language: None,
         };
         self.save(&meta)?;
         Ok(meta)
@@ -159,7 +179,7 @@ impl Store {
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let id = name.strip_suffix(".json")?;
-                if id.ends_with(".health") {
+                if id.ends_with(".health") || id.ends_with(".transcript") {
                     return None;
                 }
                 self.get(id)
@@ -176,13 +196,14 @@ impl Store {
             let _ = fs::rename(&health, self.logs.join(format!("{id}.health.json")));
             self.prune_logs();
         }
+        let _ = fs::remove_file(self.transcript_path(id));
         fs::remove_file(self.audio_path(id))?;
         fs::remove_file(self.meta_path(id))
     }
 
     /// Delete a recording on the user's request.
     pub fn discard(&self, id: &str) -> io::Result<()> {
-        for p in [self.audio_path(id), self.health_path(id), self.meta_path(id)] {
+        for p in [self.audio_path(id), self.health_path(id), self.transcript_path(id), self.meta_path(id)] {
             match fs::remove_file(&p) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -247,12 +268,14 @@ mod tests {
         assert_eq!(a.started_at, "2026-09-21T14:13:20Z");
         fs::write(s.audio_path(&a.id), b"x").unwrap();
         fs::write(s.health_path(&a.id), b"{}").unwrap();
+        fs::write(s.transcript_path(&a.id), b"{}").unwrap();
         a.status = Status::Ready;
         s.save(&a).unwrap();
         assert_eq!(s.list().len(), 2);
         assert_eq!(s.get(&a.id).unwrap().status, Status::Ready);
         s.accepted(&a.id).unwrap();
         assert_eq!(s.list().len(), 1);
+        assert!(!s.transcript_path(&a.id).exists());
         s.discard(&b.id).unwrap();
         assert!(s.list().is_empty());
     }

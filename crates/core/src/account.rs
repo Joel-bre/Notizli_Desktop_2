@@ -34,6 +34,21 @@ pub struct Settings {
     /// Remove the call's sound from the microphone while recording.
     #[serde(default = "yes")]
     pub echo_cancellation: bool,
+    /// Where recordings are transcribed: "cloud" (the audio goes to notizli.ch)
+    /// or "device" (on this computer; only the text is sent).
+    #[serde(default = "cloud")]
+    pub transcribe_on: String,
+    /// "any" or "swiss-german" (Swiss German is on this computer only).
+    #[serde(default = "any")]
+    pub language: String,
+}
+
+fn cloud() -> String {
+    "cloud".into()
+}
+
+fn any() -> String {
+    "any".into()
 }
 
 fn yes() -> bool {
@@ -42,7 +57,7 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { paired_email: None, device_label: None, upload_url: None, mic_device: None, ask_on_calls: true, open_at_login: None, echo_cancellation: true }
+        Settings { paired_email: None, device_label: None, upload_url: None, mic_device: None, ask_on_calls: true, open_at_login: None, echo_cancellation: true, transcribe_on: cloud(), language: any() }
     }
 }
 
@@ -73,6 +88,13 @@ fn entry() -> Result<keyring::Entry, String> {
 
 /// The device token, if paired.
 pub fn load_token() -> Result<Option<String>, String> {
+    // Development builds only: a test pairing without the credential store
+    // (end-to-end tests against a local server). Release builds ignore it.
+    if cfg!(debug_assertions) {
+        if let Some(t) = std::env::var("NOTIZLI_DEV_TOKEN").ok().filter(|t| !t.is_empty()) {
+            return Ok(Some(t));
+        }
+    }
     match entry()?.get_password() {
         Ok(t) if !t.is_empty() => Ok(Some(t)),
         Ok(_) => Ok(None),

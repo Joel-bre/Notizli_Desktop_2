@@ -33,7 +33,8 @@ async fn upload_due(app: &AppHandle) {
         if meta.status != Status::Ready || meta.retry_after > now_unix() || Some(&meta.id) == recording.as_ref() {
             continue;
         }
-        if !upload_one(app, &token, meta.id.clone()).await {
+        let keep_going = if meta.on_device() { send_text(app, &token, meta.id.clone()).await } else { upload_one(app, &token, meta.id.clone()).await };
+        if !keep_going {
             break;
         }
     }
@@ -42,7 +43,7 @@ async fn upload_due(app: &AppHandle) {
 /// Returns false when uploading should stop for now (token revoked).
 async fn upload_one(app: &AppHandle, token: &str, id: String) -> bool {
     let state = app.state::<AppState>();
-    let Some(mut meta) = state.store.get(&id) else { return true };
+    let Some(meta) = state.store.get(&id) else { return true };
     let path = state.store.audio_path(&id);
     let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(meta.size);
     *state.upload.current.lock().unwrap() = Some(id.clone());
@@ -74,7 +75,57 @@ async fn upload_one(app: &AppHandle, token: &str, id: String) -> bool {
     let result = state.api.upload(upload_url.as_deref(), token, &path, &meta.mime, &fields, state.upload.sent.clone()).await;
     ticker.abort();
     *state.upload.current.lock().unwrap() = None;
+    settle(app, id, meta, result)
+}
 
+/// A recording transcribed on this computer: transcribe it (once), then send
+/// the text. Returns false when uploading should stop for now.
+async fn send_text(app: &AppHandle, token: &str, id: String) -> bool {
+    let state = app.state::<AppState>();
+    let Some(mut meta) = state.store.get(&id) else { return true };
+    let saved = state.store.transcript_path(&id);
+    let transcript: serde_json::Value = match std::fs::read(&saved).ok().and_then(|d| serde_json::from_slice(&d).ok()) {
+        Some(t) => t,
+        None => {
+            if state.is_recording() {
+                return true; // after the recording
+            }
+            match crate::local::transcribe(app, &meta).await {
+                Ok(t) => {
+                    let tmp = saved.with_extension("json.tmp");
+                    if let Err(e) = std::fs::write(&tmp, serde_json::to_vec(&t).unwrap_or_default()).and_then(|_| std::fs::rename(&tmp, &saved)) {
+                        log::warn!("couldn't keep the transcript of {id}: {e}");
+                    }
+                    t
+                }
+                Err(None) => {
+                    log::info!("transcription of {id} paused for a recording");
+                    return true;
+                }
+                Err(Some(message)) => {
+                    log::warn!("{id}: {message}");
+                    retry_later(&mut meta, &message);
+                    let _ = state.store.save(&meta);
+                    let _ = app.emit("upload", serde_json::json!({ "id": id, "phase": "failed", "kind": "retry", "error": message, "title": meta.title }));
+                    changed(app);
+                    return true;
+                }
+            }
+        }
+    };
+    *state.upload.current.lock().unwrap() = Some(id.clone());
+    state.upload.total.store(0, Ordering::Relaxed);
+    state.upload.sent.store(0, Ordering::Relaxed);
+    let _ = app.emit("upload", serde_json::json!({ "id": id, "phase": "start", "sent": 0, "total": 0, "title": meta.title }));
+    let body = crate::local::upload_body(app, &meta, &transcript);
+    let result = state.api.upload_transcript(token, &body).await;
+    *state.upload.current.lock().unwrap() = None;
+    settle(app, id, meta, result)
+}
+
+/// After an upload (audio or text): forget the recording, or keep it and say why.
+fn settle(app: &AppHandle, id: String, mut meta: notizli_core::store::Meta, result: Result<api::Uploaded, ApiError>) -> bool {
+    let state = app.state::<AppState>();
     let keep_going = match result {
         Ok(done) => {
             log::info!("uploaded {} as meeting {}", id, done.meeting_id);

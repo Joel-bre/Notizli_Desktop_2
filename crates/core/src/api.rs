@@ -265,6 +265,96 @@ impl Api {
     }
 }
 
+impl Api {
+    /// A transcript made on this computer (0.6.0+): the text, no audio.
+    /// `body` follows the server's DesktopTranscript (title, started_at,
+    /// channel_layout, calendar_event_id, language, duration_sec, utterances).
+    pub async fn upload_transcript(&self, device_token: &str, body: &serde_json::Value) -> Result<Uploaded, ApiError> {
+        let url = format!("{}/api/public/recorder/transcript", self.base);
+        let resp = self.http.post(url).bearer_auth(device_token).json(body).send().await.map_err(network)?;
+        if resp.status().is_success() {
+            return resp.json::<Uploaded>().await.map_err(|e| ApiError::Server(format!("unexpected answer: {e}")));
+        }
+        let (status, msg) = read_error(resp).await;
+        Err(match status {
+            401 => ApiError::Unauthorized,
+            400 | 403 | 404 => ApiError::BadRequest(server_detail(status, &msg)),
+            _ => ApiError::Server(server_detail(status, &msg)),
+        })
+    }
+
+    /// Download `url` to `dest`, continuing a partial file (HTTP Range), and
+    /// check its size and sha256. `done` counts the bytes on disk.
+    pub async fn download_checked(&self, url: &str, dest: &Path, size: u64, sha256: &str, done: Arc<AtomicU64>) -> Result<(), ApiError> {
+        use tokio::io::AsyncWriteExt;
+        if let Some(dir) = dest.parent() {
+            tokio::fs::create_dir_all(dir).await.map_err(|e| ApiError::Network(format!("can't write {}: {e}", dir.display())))?;
+        }
+        let part = dest.with_extension("part");
+        let mut have = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+        if have > size {
+            let _ = tokio::fs::remove_file(&part).await;
+            have = 0;
+        }
+        done.fetch_add(have, Ordering::Relaxed);
+        if have < size {
+            let mut req = self.http.get(url).timeout(Duration::from_secs(3600));
+            if have > 0 {
+                req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+            }
+            let resp = req.send().await.map_err(network)?;
+            let status = resp.status().as_u16();
+            if status == 200 && have > 0 {
+                // The server ignored the range: start over.
+                done.fetch_sub(have, Ordering::Relaxed);
+                have = 0;
+            } else if status != 200 && status != 206 {
+                return Err(ApiError::Server(format!("download answered HTTP {status}")));
+            }
+            let mut f = tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(have > 0)
+                .truncate(have == 0)
+                .open(&part)
+                .await
+                .map_err(|e| ApiError::Network(format!("can't write {}: {e}", part.display())))?;
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(network)?;
+                f.write_all(&chunk).await.map_err(|e| ApiError::Network(format!("can't write the download: {e}")))?;
+                done.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
+            f.flush().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        }
+        let part2 = part.clone();
+        let digest = tokio::task::spawn_blocking(move || sha256_file(&part2)).await.map_err(|e| ApiError::Network(e.to_string()))?;
+        let digest = digest.map_err(|e| ApiError::Network(format!("can't read the download: {e}")))?;
+        if digest != sha256 {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(ApiError::Server(format!("{} arrived damaged; it will be downloaded again", dest.file_name().and_then(|n| n.to_str()).unwrap_or("a file"))));
+        }
+        tokio::fs::rename(&part, dest).await.map_err(|e| ApiError::Network(format!("can't save {}: {e}", dest.display())))?;
+        Ok(())
+    }
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +472,44 @@ mod tests {
         let body = srv.requests()[0].body_text();
         assert!(body.contains("name=\"calendar_event_id\"\r\n\r\nm:AAMk1=/+x"), "{body}");
         assert!(body.contains("name=\"title\"\r\n\r\nZoom call — 14 Oct 2026, 15:03"));
+    }
+
+    #[tokio::test]
+    async fn sends_a_transcript_and_reads_refusals() {
+        let srv = TestServer::start(vec![
+            Reply::json(202, r#"{"meeting_id":"m1"}"#),
+            Reply::text(403, "Transcription on this computer isn't available for this account yet."),
+        ])
+        .await;
+        let api = Api::new(&srv.url());
+        let body = serde_json::json!({ "language": "swiss-german", "duration_sec": 3.0, "utterances": [] });
+        assert_eq!(api.upload_transcript("ccp_x", &body).await.unwrap().meeting_id, "m1");
+        let e = api.upload_transcript("ccp_x", &body).await.unwrap_err();
+        assert!(matches!(&e, ApiError::BadRequest(m) if m.contains("isn't available")), "{e:?}");
+        let r = &srv.requests()[0];
+        assert_eq!(r.header("authorization").as_deref(), Some("Bearer ccp_x"));
+        assert!(r.body_text().contains("swiss-german"));
+    }
+
+    #[tokio::test]
+    async fn download_checks_the_file_and_starts_over_when_the_range_is_ignored() {
+        let srv = TestServer::start(vec![Reply::text(200, "hello world"), Reply::text(200, "hello world")]).await;
+        let api = Api::new(&srv.url());
+        let dir = std::env::temp_dir().join(format!("notizli-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("a/model.onnx");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(dest.with_extension("part"), b"hel").unwrap();
+        let done = Arc::new(AtomicU64::new(0));
+        let sha = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+        api.download_checked(&format!("{}/m", srv.url()), &dest, 11, sha, done.clone()).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello world");
+        assert_eq!(done.load(Ordering::Relaxed), 11);
+        assert_eq!(srv.requests()[0].header("range").as_deref(), Some("bytes=3-"));
+        // A wrong checksum: refused, nothing kept.
+        let other = dir.join("b.onnx");
+        let e = api.download_checked(&format!("{}/m", srv.url()), &other, 11, &"0".repeat(64), Arc::new(AtomicU64::new(0))).await.unwrap_err();
+        assert!(e.to_string().contains("damaged"), "{e}");
+        assert!(!other.exists() && !other.with_extension("part").exists());
     }
 }

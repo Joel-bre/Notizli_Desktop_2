@@ -57,6 +57,17 @@
 
     <label class="field" for="device">Microphone</label>
     <select id="device"><option value="">Default microphone</option></select>
+    <label class="field" for="transcribe-on">Transcription</label>
+    <select id="transcribe-on">
+      <option value="device">On this computer: only the text is sent</option>
+      <option value="cloud">Notizli cloud (EU): the audio is uploaded</option>
+    </select>
+    <label class="field" for="language">Language</label>
+    <select id="language">
+      <option value="any">Any language</option>
+      <option value="swiss-german">Swiss German (on this computer)</option>
+    </select>
+    <p class="muted" id="models-line" hidden><span id="models-text"></span> <button class="link" id="models-btn" hidden>Download now</button></p>
     <label class="check-row"><input type="checkbox" id="ask-on-calls" /> Ask me to record when a call or meeting starts</label>
     <label class="check-row"><input type="checkbox" id="echo-cancellation" /> Remove the call's sound from my microphone</label>
     <label class="check-row"><input type="checkbox" id="open-at-login" /> Open Notizli when I log in</label>

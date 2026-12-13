@@ -18,6 +18,8 @@ let micsLoaded = false;
 let shownMeetingId = null; // the meeting the tick-box offers
 // What the engine said about the last recording: {id, ok, text}.
 let lastCheck = null;
+// Recordings transcribed on this computer (for the wording after they are sent).
+const onDevice = new Set();
 
 // ---- helpers -----------------------------------------------------------------
 
@@ -158,6 +160,9 @@ function renderUnsent() {
       const bits = [fmtDate(r.started_at), fmtClock(r.duration_ms), fmtSize(r.size)];
       if (r.recovered) bits.push("recovered after the app stopped");
       if (S.upload && S.upload.id === r.id && S.upload.total) bits.push(`uploading ${Math.round((100 * S.upload.sent) / S.upload.total)}%`);
+      const w = S.local && S.local.working;
+      if (w && w[0] === r.id) bits.push(`transcribing on this computer ${Math.round(100 * w[1])}%`);
+      else if (r.on_device) bits.push("transcribed on this computer");
       meta.textContent = bits.filter(Boolean).join(" · ");
       li.append(t, meta);
       if (r.status === "too_large") {
@@ -212,6 +217,7 @@ function renderIdle() {
   $("ask-on-calls").checked = S.ask_on_calls;
   $("echo-cancellation").checked = S.echo_cancellation;
   $("open-at-login").checked = S.open_at_login;
+  renderTranscription();
   if (!micsLoaded) loadMics();
   const cal = S.calendar;
   const nowId = cal && cal.now ? cal.now.id : null;
@@ -225,6 +231,37 @@ function renderIdle() {
   $("next-meeting").hidden = !(cal && cal.next);
   $("next-meeting").textContent = cal && cal.next ? `Next meeting: ${cal.next}` : "";
   $("connect-calendar").hidden = !(cal && cal.connect);
+}
+
+function renderTranscription() {
+  $("transcribe-on").value = S.transcribe_on === "device" ? "device" : "cloud";
+  $("language").value = S.language === "swiss-german" ? "swiss-german" : "any";
+  const L = S.local || {};
+  const device = S.transcribe_on === "device";
+  $("models-line").hidden = !device;
+  if (!device) return;
+  let text = "";
+  let button = null;
+  if (L.downloading) {
+    text = `Downloading the speech models: ${fmtSize(L.dl_done)} of ${fmtSize(L.dl_total)}.`;
+  } else if (L.dl_error) {
+    text = L.dl_error;
+    button = "Try again";
+  } else if (!L.models_ready) {
+    text = `The speech models (${fmtSize(L.models_missing)}) download once, then everything runs on this computer.`;
+    button = "Download now";
+  } else {
+    text = "Speech models ready. Recordings are transcribed here after you stop; only the text goes to Notizli.";
+  }
+  $("models-text").textContent = text;
+  $("models-btn").hidden = !button;
+  if (button) $("models-btn").textContent = button;
+}
+
+function setTranscription() {
+  invoke("set_transcription", { on: $("transcribe-on").value, language: $("language").value })
+    .then(refresh)
+    .catch((e) => toast(errText(e)));
 }
 
 async function loadMics() {
@@ -276,9 +313,34 @@ function renderUploading() {
   const id = mode.uploading;
   showCheck($("upload-check"), id);
   const u = S.upload && S.upload.id === id ? S.upload : null;
-  const title = (S.unsent.find((x) => x.id === id) || {}).title || "";
+  const entry = S.unsent.find((x) => x.id === id) || {};
+  const title = entry.title || "";
   $("upload-title").textContent = title;
-  if (u && u.total) {
+  const L = S.local || {};
+  if (entry.on_device) onDevice.add(id);
+  if (entry.on_device && !u) {
+    if (L.working && L.working[0] === id) {
+      const pct = Math.min(100, Math.round(100 * L.working[1]));
+      $("upload-label").textContent = `Transcribing on this computer ${pct}%`;
+      $("upload-fill").style.width = `${pct}%`;
+      $("upload-detail").textContent = "The audio stays on this computer; only the text is sent to Notizli.";
+    } else if (L.downloading) {
+      const pct = L.dl_total ? Math.min(100, Math.round((100 * L.dl_done) / L.dl_total)) : 0;
+      $("upload-label").textContent = `Downloading the speech models ${pct}%`;
+      $("upload-fill").style.width = `${pct}%`;
+      $("upload-detail").textContent = `${fmtSize(L.dl_done)} of ${fmtSize(L.dl_total)}, once. The recording is safe on this computer.`;
+    } else {
+      $("upload-label").textContent = "Getting ready to transcribe…";
+      $("upload-fill").style.width = "0%";
+      $("upload-detail").textContent = "The recording is safe on this computer.";
+    }
+    return show("s-uploading");
+  }
+  if (entry.on_device) {
+    $("upload-label").textContent = "Sending the text…";
+    $("upload-fill").style.width = "100%";
+    $("upload-detail").textContent = "The audio stays on this computer until Notizli has the text.";
+  } else if (u && u.total) {
     const pct = Math.min(100, Math.round((100 * u.sent) / u.total));
     $("upload-label").textContent = `Uploading ${pct}%`;
     $("upload-fill").style.width = `${pct}%`;
@@ -292,9 +354,16 @@ function renderUploading() {
 
 function renderDone(v) {
   showCheck($("done-check"), v.id);
-  $("done-title").textContent = v.meeting_id ? "Uploaded — transcription started" : "Saved on this computer";
+  const local = onDevice.has(v.id);
+  $("done-title").textContent = v.meeting_id
+    ? local
+      ? "Transcribed on this computer and sent"
+      : "Uploaded — transcription started"
+    : "Saved on this computer";
   $("done-text").textContent = v.meeting_id
-    ? "Minutes and action items appear on the meeting page once the transcript is ready."
+    ? local
+      ? "The transcript is on the meeting page; minutes and action items follow shortly. The audio was deleted from this computer."
+      : "Minutes and action items appear on the meeting page once the transcript is ready."
     : "Pair this recorder with your Notizli account and it uploads the recording right away.";
   $("open-meeting-btn").hidden = !v.meeting_id;
   $("done-pair-btn").hidden = !!v.meeting_id || S.paired;
@@ -478,6 +547,9 @@ function uploadErrorView(id, kind, message) {
   if (kind === "too_large") {
     return { title: "The recording is too large", message, note: "Keep it with Save a copy…", saveId: id };
   }
+  if (onDevice.has(id)) {
+    return { title: "Not sent yet", message, note: "The recording is kept on this computer and is tried again automatically.", retryId: id, saveId: id };
+  }
   return { title: "Upload didn't go through", message, note: "The recording is kept and will be sent again automatically.", retryId: id, saveId: id };
 }
 
@@ -598,6 +670,9 @@ $("error-back-btn").onclick = () => {
 $("update-btn").onclick = () => invoke("install_update").catch((e) => toast(errText(e)));
 $("diagnostics-btn").onclick = () => invoke("open_diagnostics").catch((e) => toast(errText(e)));
 $("ask-on-calls").onchange = () => invoke("set_ask_on_calls", { on: $("ask-on-calls").checked }).catch((e) => toast(errText(e)));
+$("transcribe-on").onchange = setTranscription;
+$("language").onchange = setTranscription;
+$("models-btn").onclick = () => invoke("download_models").then(refresh).catch((e) => toast(errText(e)));
 $("echo-cancellation").onchange = () => invoke("set_echo_cancellation", { on: $("echo-cancellation").checked }).catch((e) => toast(errText(e)));
 $("open-at-login").onchange = () =>
   invoke("set_open_at_login", { on: $("open-at-login").checked }).catch((e) => {

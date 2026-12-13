@@ -20,6 +20,7 @@ To try it: [TESTING.md](TESTING.md).
 | `crates/engine` | Recording engine: capture per platform, mixer, Opus encoder, crash-safe WebM writer, health report. |
 | `crates/core` | notizli.ch API (pairing, upload, upcoming meetings), pairing links, device token in the OS credential store, the queue of recordings waiting for upload. |
 | `crates/rec-cli` | `notizli-rec`: records to a file and prints a plain result. A hardware check without the app; `record-test.bat` runs it by double-click on Windows. |
+| `crates/asr` | Transcription on this computer (0.6.0): the same Parakeet models, pause cutting and speaker separation as notizli.ch's "On this computer" in the browser, run natively with ONNX Runtime. `notizli-asr-bench` measures speed and compares with a browser transcript; `speed-test.bat` runs it by drag-and-drop on Windows. |
 | `app/src-tauri` | The app's Rust side: commands for the window, uploader, deep links, keep-awake, quit guard, call detection, the "Record this call?" box, the menu bar icon. |
 | `app/ui` | The window: plain HTML/CSS/JS in the Notizli brand (no framework, no build step). |
 
@@ -136,6 +137,32 @@ manager. **If the key is lost, installed copies can never update again**
 
 Design: `docs/superpowers/specs/2026-10-12-auto-update-design.md`.
 
+## Transcription on this computer (0.6.0)
+
+Settings: **Transcription** "On this computer" or "Notizli cloud (EU)", and
+**Language** "Any language" or "Swiss German" (Swiss German is on this
+computer only). The choice is fixed per recording when it starts.
+
+- The speech models (about 700 MB per language) download once from
+  `notizli.ch/asr-assets/m/…` into `<app data>/models`, resuming after a break
+  and checked against sizes and SHA-256 in `crates/asr/src/models.rs`.
+- After Stop, the uploader transcribes the saved WebM here (processor only),
+  keeps the text as `unsent/<id>.transcript.json`, and sends it to
+  `POST /api/public/recorder/transcript` (JSON, device token). The audio is
+  deleted only once that answered 202, as with a cloud upload.
+- A recording that starts while a transcription runs stops it; it starts again
+  after the recording.
+- Measured on an M-series Mac: 26–46x real time (an hour of meeting in about
+  1.3–2.3 minutes), 1.2–2.9 GB memory at the peak; text within 3–6 % of the
+  browser's words on the same files (rounding differences, same timings).
+- Processor only on purpose: ONNX Runtime's automatic device choice handed the
+  encoder to Core ML, which compiled a copy per input length and reached 15 GB.
+
+Credits: NVIDIA Parakeet TDT 0.6B v3 (CC BY 4.0); Swiss German fine-tune by
+Flurin17 (CC BY-NC 4.0, used with the author's agreement); Silero VAD (MIT);
+pyannote segmentation 3.0 (MIT); WeSpeaker ResNet34 (CC BY 4.0); ONNX Runtime
+(MIT).
+
 ## Server contract (unchanged)
 
 `POST /api/public/recorder/pair-preview`, `/pair` and `/upload` exactly as the
@@ -215,4 +242,5 @@ only while this repository is public.
 - **macOS universal build** (Intel Macs): currently Apple Silicon only.
 - **Noise suppression** (echo cancellation is done; see "How recording works").
 - **Separate-track transcription on the server** (room vs. online speakers).
-- **On-device transcription** ("private mode"), for later.
+- **Graphics chip / Neural Engine** for on-device transcription (processor
+  only in 0.6.0).

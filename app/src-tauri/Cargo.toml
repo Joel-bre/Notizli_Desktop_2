@@ -13,6 +13,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 notizli-engine.workspace = true
 notizli-core.workspace = true
+notizli-asr = { workspace = true, features = ["opus"] }
 serde.workspace = true
 serde_json.workspace = true
 log = { workspace = true, features = ["std"] }

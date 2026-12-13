@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/engine", "crates/core", "crates/rec-cli", "app/src-tauri"]
+members = ["crates/engine", "crates/core", "crates/asr", "crates/rec-cli", "app/src-tauri"]
 # The Tauri app needs WebView system libraries on Linux; CI builds it on
 # Windows and macOS explicitly. `cargo test` at the root covers the rest.
-default-members = ["crates/engine", "crates/core", "crates/rec-cli"]
+default-members = ["crates/engine", "crates/core", "crates/asr", "crates/rec-cli"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "UNLICENSED"
 publish = false
@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 notizli-engine = { path = "crates/engine" }
 notizli-core = { path = "crates/core" }
+notizli-asr = { path = "crates/asr", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

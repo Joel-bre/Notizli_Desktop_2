@@ -8,6 +8,7 @@
 mod commands;
 mod calendar;
 mod detect;
+mod local;
 mod logfile;
 mod prompt;
 mod state;
@@ -122,6 +123,8 @@ fn main() {
             commands::set_ask_on_calls,
             commands::set_echo_cancellation,
             commands::set_open_at_login,
+            commands::set_transcription,
+            commands::download_models,
             commands::prompt_view,
             commands::prompt_record,
             commands::prompt_dismiss,

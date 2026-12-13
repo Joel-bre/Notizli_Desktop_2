@@ -28,6 +28,8 @@ pub struct AppState {
     pub watcher: Mutex<CallWatcher>,
     /// The user's upcoming meetings, in memory only (see calendar.rs).
     pub calendar: crate::calendar::CalendarState,
+    /// Transcription on this computer (see local.rs).
+    pub local: crate::local::LocalState,
 }
 
 pub struct Active {
@@ -85,6 +87,7 @@ impl AppState {
             upload: UploadState::default(),
             watcher: Mutex::new(CallWatcher::default()),
             calendar: Default::default(),
+            local: Default::default(),
         })
     }
 
