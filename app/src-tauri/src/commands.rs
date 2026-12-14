@@ -404,7 +404,15 @@ async fn start(app: AppHandle, title: Option<String>, pick: Option<(String, Opti
         capture_other_side: true,
         echo_cancellation,
         writing_app: format!("Notizli {}", app.package_info().version),
+        tap: None,
     };
+    // "On this computer" with the models here: also transcribe during the meeting.
+    let mut cfg = cfg;
+    let live = crate::live::prepare(&state, &meta);
+    if let Some((tx, _)) = &live {
+        cfg.tap = Some(tx.clone());
+    }
+    let live_rx = live.map(|(_, rx)| rx);
     let started = tauri::async_runtime::spawn_blocking(move || {
         // macOS: make sure the permission prompt is answered before opening devices.
         if !notizli_engine::request_microphone_access().unwrap_or(true) {
@@ -425,6 +433,10 @@ async fn start(app: AppHandle, title: Option<String>, pick: Option<(String, Opti
         }
     };
     log::info!("recording {} started ({})", meta.id, recorder.layout().as_str());
+    if let Some(rx) = live_rx {
+        let channels = if recorder.layout() == notizli_engine::ChannelLayout::MicRemote { 2 } else { 1 };
+        crate::live::spawn(&state, &meta, rx, channels);
+    }
     meta.channel_layout = recorder.layout().as_str().to_string();
     // The meeting the user picked ("g:…"/"m:…", or "none"); without a pick,
     // attach_now below asks notizli.ch once the recording runs.
@@ -484,6 +496,7 @@ pub async fn finish_recording(app: AppHandle) -> Res<FinishView> {
             let fallback = dir.join(format!("Notizli recording {}.webm", meta.id));
             std::fs::write(&fallback, &bytes).map_err(|e| format!("The recording could not be saved anywhere: {e}"))?;
             saved_elsewhere = Some(fallback.display().to_string());
+            crate::local::drop_live(&state, &meta.id);
             let _ = state.store.discard(&meta.id);
         }
     }
@@ -501,6 +514,7 @@ pub async fn discard_recording(app: AppHandle) -> Res<()> {
     let active = state.recording.lock().unwrap().take().ok_or("Not recording.")?;
     let Active { recorder, meta, .. } = active;
     log::info!("recording {} discarded", meta.id);
+    crate::local::drop_live(&state, &meta.id);
     let _ = tauri::async_runtime::spawn_blocking(move || recorder.discard()).await;
     let _ = state.store.discard(&meta.id);
     changed(&app);
@@ -736,6 +750,7 @@ pub fn discard_unsent(app: AppHandle, state: State<'_, AppState>, id: String) ->
     if state.local.working.lock().unwrap().as_ref().is_some_and(|(w, _)| *w == id) {
         return Err("This recording is being transcribed right now.".into());
     }
+    crate::local::drop_live(&state, &id);
     state.store.discard(&id).map_err(|e| e.to_string())?;
     changed(&app);
     Ok(())

@@ -28,6 +28,11 @@ opus = { version = "0.4", optional = true }
 # Peak memory in the test tool.
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [[bin]]
 name = "notizli-asr-bench"

@@ -8,6 +8,7 @@
 mod commands;
 mod calendar;
 mod detect;
+mod live;
 mod local;
 mod logfile;
 mod prompt;

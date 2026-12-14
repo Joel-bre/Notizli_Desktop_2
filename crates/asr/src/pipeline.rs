@@ -148,104 +148,158 @@ pub struct Options<'a> {
     pub cancel: &'a AtomicBool,
 }
 
+/// A whole recording, as fast as the computer allows: the same steps as live,
+/// fed 10 s at a time.
 pub fn transcribe(engine: &mut Engine, audio: &Audio, opts: &Options) -> Result<Output, Error> {
-    let t0 = Instant::now();
-    let swiss = opts.language == Language::SwissGerman;
-    let rules = Rules { silence_ms: 600.0, max_seg_s: 15.0, threshold: 0.5, soft_max_s: if swiss { 15.0 } else { 3.0 } };
-    let block_s = if swiss { BLOCK_S } else { 0.0 };
-    let split = opts.sides && audio.channels.len() >= 2;
-    let feeds: Vec<(Side, Vec<f32>)> = if split {
-        vec![(Side::You, audio.channels[0].clone()), (Side::Call, audio.channels[1].clone())]
-    } else {
-        vec![(Side::Audio, audio.mono())]
-    };
     let total_s = audio.seconds();
-    let mut sources: Vec<Source> = feeds
-        .iter()
-        .map(|(side, _)| Source {
-            side: *side,
-            seg: Segmenter::new(rules),
-            parts: Vec::new(),
-            parts_s: 0.0,
-            last_sent: None,
-            diarize: *side != Side::You && opts.speakers,
-            diar_parts: Vec::new(),
-            diar_parts_s: 0.0,
-            items: Vec::new(),
-            timeline: Vec::new(),
-            n_speakers: 0,
-        })
-        .collect();
-    let mut run = Run { finals: Vec::new(), stats: Stats { audio_s: total_s, ..Stats::default() }, finalized_s: 0.0, block_s };
-    // Out of the engine while it runs (the loop also needs the engine), put back at the end.
-    let mut diar_owned = if opts.speakers { engine.diarizer.take() } else { None };
-    if opts.speakers && diar_owned.is_none() {
-        run.stats.speakers_failed = true;
+    let split = opts.sides && audio.channels.len() >= 2;
+    let mono;
+    let chans: Vec<&[f32]> = if split || audio.channels.len() <= 1 {
+        audio.channels.iter().map(Vec::as_slice).collect()
+    } else {
+        mono = audio.mono();
+        vec![mono.as_slice()]
+    };
+    let mut live = Live::new(engine, opts.language, chans.len().max(1), opts.sides, opts.speakers);
+    let len = chans.iter().map(|c| c.len()).max().unwrap_or(0);
+    let mut o = 0;
+    while o < len {
+        let e = (o + FEED_STEP).min(len);
+        let piece: Vec<&[f32]> = chans.iter().map(|c| &c[o.min(c.len())..e.min(c.len())]).collect();
+        live.push(&piece, opts.cancel)?;
+        if total_s > 0.0 {
+            (opts.progress)((live.done_s() / total_s).min(1.0));
+        }
+        o = e;
     }
-    let result = feed(engine, &feeds, &mut sources, &mut run, &mut diar_owned.as_mut(), total_s, opts);
-    if diar_owned.is_some() {
-        engine.diarizer = diar_owned;
-    }
-    result?;
-
-    // Group the voice prints into speakers once, at the end: only the final grouping is used,
-    // and redoing it after every block made long meetings slow (the web page has the same issue).
-    let t = Instant::now();
-    for src in sources.iter_mut().filter(|s| s.diarize) {
-        let (timeline, n) = diar::cluster(&src.items, diar::SIM_THRESHOLD);
-        src.timeline = timeline;
-        src.n_speakers = n;
-    }
-    run.stats.diar_ms += t.elapsed().as_secs_f64() * 1000.0;
-
-    let lines = rebuild(&run.finals, &sources);
+    let out = live.finish(opts.cancel)?;
     (opts.progress)(1.0);
-    run.stats.total_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    Ok(Output { call: split, lines, stats: run.stats })
+    Ok(out)
 }
 
-fn feed(
-    engine: &mut Engine,
-    feeds: &[(Side, Vec<f32>)],
-    sources: &mut [Source],
-    run: &mut Run,
-    diarizer: &mut Option<&mut Diarizer>,
-    total_s: f64,
-    opts: &Options,
-) -> Result<(), Error> {
+/// Transcription that is fed as the audio comes in (during a meeting), and
+/// finished when it ends. Feeding a recording in any piece sizes gives the
+/// same transcript as feeding it at once.
+pub struct Live<'e> {
+    engine: &'e mut Engine,
+    /// The speaker models, out of the engine while this runs (the steps also need the engine).
+    diar: Option<Diarizer>,
+    split: bool,
+    sources: Vec<Source>,
+    run: Run,
+    fed: usize,
+    t0: Instant,
+}
 
-    let len = feeds.iter().map(|(_, p)| p.len()).max().unwrap_or(0);
-    let mut o = 0;
-    loop {
-        let last = o >= len;
-        for (i, (_, pcm)) in feeds.iter().enumerate() {
-            if opts.cancel.load(Ordering::Relaxed) {
+impl<'e> Live<'e> {
+    /// `channels`: what [`Live::push`] gets. With `sides` and two channels,
+    /// channel 0 is you and channel 1 the call; otherwise they are mixed.
+    pub fn new(engine: &'e mut Engine, language: Language, channels: usize, sides: bool, speakers: bool) -> Live<'e> {
+        let swiss = language == Language::SwissGerman;
+        let rules = Rules { silence_ms: 600.0, max_seg_s: 15.0, threshold: 0.5, soft_max_s: if swiss { 15.0 } else { 3.0 } };
+        let block_s = if swiss { BLOCK_S } else { 0.0 };
+        let split = sides && channels >= 2;
+        let sides_list: Vec<Side> = if split { vec![Side::You, Side::Call] } else { vec![Side::Audio] };
+        let sources = sides_list
+            .iter()
+            .map(|side| Source {
+                side: *side,
+                seg: Segmenter::new(rules),
+                parts: Vec::new(),
+                parts_s: 0.0,
+                last_sent: None,
+                diarize: *side != Side::You && speakers,
+                diar_parts: Vec::new(),
+                diar_parts_s: 0.0,
+                items: Vec::new(),
+                timeline: Vec::new(),
+                n_speakers: 0,
+            })
+            .collect();
+        let diar = if speakers { engine.diarizer.take() } else { None };
+        let stats = Stats { speakers_failed: speakers && diar.is_none(), ..Stats::default() };
+        Live { engine, diar, split, sources, run: Run { finals: Vec::new(), stats, finalized_s: 0.0, block_s }, fed: 0, t0: Instant::now() }
+    }
+
+    /// 16 kHz samples, one slice per channel (as many channels as given to [`Live::new`]).
+    pub fn push(&mut self, channels: &[&[f32]], cancel: &AtomicBool) -> Result<(), Error> {
+        let n = channels.iter().map(|c| c.len()).max().unwrap_or(0);
+        let mixed;
+        let feeds: Vec<&[f32]> = if self.split || channels.len() <= 1 {
+            channels.iter().take(self.sources.len()).copied().collect()
+        } else {
+            let k = channels.len() as f32;
+            let mut m = vec![0f32; n];
+            for c in channels {
+                for (o, v) in m.iter_mut().zip(c.iter()) {
+                    *o += v / k;
+                }
+            }
+            mixed = m;
+            vec![mixed.as_slice()]
+        };
+        let Live { engine, diar, sources, run, .. } = self;
+        for (i, pcm) in feeds.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
             let tv = Instant::now();
-            if last {
-                sources[i].seg.flush();
-            } else {
-                sources[i].seg.push(&mut engine.vad, &pcm[o..(o + FEED_STEP).min(pcm.len())])?;
-            }
+            sources[i].seg.push(&mut engine.vad, pcm)?;
             run.stats.vad_ms += tv.elapsed().as_secs_f64() * 1000.0;
             for seg in sources[i].seg.take() {
-                run.on_segment(engine, sources, i, seg, diarizer)?;
-            }
-            if last {
-                run.flush_block(engine, sources, i)?;
-                flush_diar(&mut run.stats, &mut sources[i], diarizer);
+                run.on_segment(engine, sources, i, seg, &mut diar.as_mut())?;
             }
         }
-        if total_s > 0.0 {
-            (opts.progress)((run.finalized_s / total_s).min(1.0));
-        }
-        if last {
-            break;
-        }
-        o += FEED_STEP;
+        self.fed += n;
+        Ok(())
     }
-    Ok(())
+
+    /// Seconds of audio fed so far.
+    pub fn heard_s(&self) -> f64 {
+        self.fed as f64 / SR as f64
+    }
+
+    /// Seconds of audio whose text is final (lags what was heard by up to a block).
+    pub fn done_s(&self) -> f64 {
+        self.run.finalized_s
+    }
+
+    /// End of the audio: the last sentences, then who spoke when.
+    pub fn finish(mut self, cancel: &AtomicBool) -> Result<Output, Error> {
+        let (fed, t0, split) = (self.fed, self.t0, self.split);
+        let Live { engine, diar, sources, run, .. } = &mut self;
+        for i in 0..sources.len() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            sources[i].seg.flush();
+            for seg in sources[i].seg.take() {
+                run.on_segment(engine, sources, i, seg, &mut diar.as_mut())?;
+            }
+            run.flush_block(engine, sources, i)?;
+            flush_diar(&mut run.stats, &mut sources[i], &mut diar.as_mut());
+        }
+        // Voices are grouped once, at the end: only the final grouping is used.
+        let t = Instant::now();
+        for src in sources.iter_mut().filter(|s| s.diarize) {
+            let (timeline, n) = diar::cluster(&src.items, diar::SIM_THRESHOLD);
+            src.timeline = timeline;
+            src.n_speakers = n;
+        }
+        run.stats.diar_ms += t.elapsed().as_secs_f64() * 1000.0;
+        let lines = rebuild(&run.finals, sources);
+        run.stats.audio_s = fed as f64 / SR as f64;
+        run.stats.total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(Output { call: split, lines, stats: std::mem::take(&mut run.stats) })
+    }
+}
+
+impl Drop for Live<'_> {
+    fn drop(&mut self) {
+        if let Some(d) = self.diar.take() {
+            self.engine.diarizer = Some(d);
+        }
+    }
 }
 
 struct Run {

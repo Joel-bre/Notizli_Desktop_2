@@ -30,7 +30,7 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(input) = args.first().filter(|a| !a.starts_with("--")).map(PathBuf::from) else {
-        return Err("usage: notizli-asr-bench <recording> [--lang any|sg] [--backend cpu|coreml|directml] [--threads N] [--models DIR] [--no-speakers] [--sides] [--compare ref.json] [--out out.json]".into());
+        return Err("usage: notizli-asr-bench <recording> [--lang any|sg] [--backend cpu|coreml|directml] [--threads N] [--models DIR] [--no-speakers] [--sides] [--compare ref.json] [--out out.json] [--live [--pace X]]".into());
     };
     let language = match arg(&args, "--lang").as_deref() {
         Some("sg") | Some("swiss-german") => Language::SwissGerman,
@@ -41,6 +41,10 @@ fn run() -> Result<(), String> {
     let models = arg(&args, "--models").map(PathBuf::from).unwrap_or_else(default_models);
     let speakers = !args.iter().any(|a| a == "--no-speakers");
     let sides = args.iter().any(|a| a == "--sides");
+    // --live: as during a meeting (low priority, fewer threads, fed 100 ms at a time);
+    // --pace X: feed at X times real time (1 = as fast as people speak; 0 = no waiting).
+    let live = args.iter().any(|a| a == "--live");
+    let pace: f64 = arg(&args, "--pace").and_then(|p| p.parse().ok()).unwrap_or(0.0);
 
     let peak = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
@@ -73,7 +77,16 @@ fn run() -> Result<(), String> {
     println!("  length    {:.1} min, {} channel(s) (read in {read_s:.1} s)", audio.seconds() / 60.0, audio.channels.len());
 
     let t = Instant::now();
-    let mut engine = Engine::load(&models, EngineConfig { language, backend, threads, speakers }).map_err(|e| e.to_string())?;
+    let config = if live {
+        notizli_asr::priority::lower_this_thread();
+        EngineConfig::live(language, speakers)
+    } else {
+        EngineConfig { threads, ..EngineConfig::full(language, backend, speakers) }
+    };
+    if live {
+        println!("  live      {} threads, low priority{}", config.threads, if pace > 0.0 { format!(", fed at {pace}x real time") } else { String::new() });
+    }
+    let mut engine = Engine::load(&models, config).map_err(|e| e.to_string())?;
     let load_s = t.elapsed().as_secs_f64();
     std::thread::sleep(Duration::from_millis(400));
     println!("  models    loaded in {load_s:.1} s ({:.0} MB in memory)", peak.load(Ordering::Relaxed) as f64 / 1e6);
@@ -96,12 +109,39 @@ fn run() -> Result<(), String> {
             eprint!("\r  working   {pct:>3}%");
         }
     };
-    let out = pipeline::transcribe(
-        &mut engine,
-        &audio,
-        &pipeline::Options { language, sides, speakers, progress: &progress, cancel: &cancel },
-    )
-    .map_err(|e| e.to_string())?;
+    let cpu0 = cpu_ms();
+    let mut wait_s = 0.0;
+    let out = if live {
+        // 100 ms at a time, as the recorder hands it over.
+        let chans = if sides { audio.channels.clone() } else { vec![audio.mono()] };
+        let step = notizli_asr::SR / 10;
+        let len = chans.iter().map(Vec::len).max().unwrap_or(0);
+        let mut l = pipeline::Live::new(&mut engine, language, chans.len(), sides, speakers);
+        let t = Instant::now();
+        let mut o = 0;
+        while o < len {
+            let e = (o + step).min(len);
+            let piece: Vec<&[f32]> = chans.iter().map(|c| &c[o.min(c.len())..e.min(c.len())]).collect();
+            l.push(&piece, &cancel).map_err(|e| e.to_string())?;
+            o = e;
+            if pace > 0.0 {
+                let due = o as f64 / notizli_asr::SR as f64 / pace;
+                let now = t.elapsed().as_secs_f64();
+                if due > now {
+                    std::thread::sleep(Duration::from_secs_f64(due - now));
+                }
+            }
+            progress(o as f64 / len as f64);
+        }
+        let t_end = Instant::now();
+        let out = l.finish(&cancel).map_err(|e| e.to_string())?;
+        wait_s = t_end.elapsed().as_secs_f64();
+        out
+    } else {
+        pipeline::transcribe(&mut engine, &audio, &pipeline::Options { language, sides, speakers, progress: &progress, cancel: &cancel })
+            .map_err(|e| e.to_string())?
+    };
+    let cpu_s = (cpu_ms() - cpu0) as f64 / 1000.0;
     eprintln!();
     stop.store(true, Ordering::Relaxed);
     let _ = sampler.join();
@@ -114,10 +154,17 @@ fn run() -> Result<(), String> {
     println!("  speed     {speed:.1}x real time: one hour of meeting takes about {hour_min:.1} minutes");
     println!("  time      {:.1} s in all: speech model {:.1} s, pause detection {:.1} s, speakers {:.1} s", s.total_ms / 1000.0, s.asr_ms / 1000.0, s.vad_ms / 1000.0, s.diar_ms / 1000.0);
     println!("  memory    {:.0} MB at the peak", peak.load(Ordering::Relaxed) as f64 / 1e6);
+    println!("  processor {cpu_s:.1} s of processor time ({:.2} cores on average while it ran)", cpu_s / (s.total_ms / 1000.0).max(0.001));
+    if live && pace > 0.0 {
+        println!("  after end text ready {wait_s:.1} s after the audio ended");
+    }
     println!("  lines     {} ({} speech pieces, {} retried, {} helped)", out.lines.len(), s.blocks, s.retries, s.retries_helped);
     let mut who: Vec<&str> = out.lines.iter().map(|l| l.who.as_str()).collect();
     who.sort_unstable();
     who.dedup();
+    if let Some(d) = &engine.diarizer {
+        println!("  speakers  segmentation {:.1} s, fbank {:.1} s, fingerprints {:.1} s ({} made)", d.prof[0] / 1000.0, d.prof[1] / 1000.0, d.prof[2] / 1000.0, d.n_embeds);
+    }
     println!("  speakers  {}{}", who.join(", "), if s.speakers_failed { " (speaker separation failed)" } else { "" });
 
     let mut compare = serde_json::Value::Null;
@@ -188,4 +235,12 @@ fn edit_distance(a: &[String], b: &[String]) -> usize {
         prev = cur;
     }
     prev[b.len()]
+}
+
+/// Processor time this program has used so far, in ms.
+fn cpu_ms() -> u64 {
+    let mut sys = sysinfo::System::new();
+    let Ok(pid) = sysinfo::get_current_pid() else { return 0 };
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    sys.process(pid).map_or(0, |p| p.accumulated_cpu_time())
 }

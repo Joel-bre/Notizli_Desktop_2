@@ -2776,6 +2776,7 @@ dependencies = [
 name = "notizli"
 version = "0.6.0"
 dependencies = [
+ "hound",
  "keepawake",
  "log",
  "notizli-asr",
@@ -2800,6 +2801,7 @@ name = "notizli-asr"
 version = "0.6.0"
 dependencies = [
  "hound",
+ "libc",
  "log",
  "notizli-engine",
  "opus",
@@ -2810,6 +2812,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "thiserror 2.0.21",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

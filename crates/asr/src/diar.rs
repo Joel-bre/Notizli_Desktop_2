@@ -50,6 +50,9 @@ pub struct Diarizer {
     filters: Vec<Vec<f32>>,
     window: Vec<f64>,
     fft: Arc<dyn Fft<f64>>,
+    /// Where the time goes, in ms: segmentation model, fbank, fingerprint model; and fingerprints made.
+    pub prof: [f64; 3],
+    pub n_embeds: usize,
 }
 
 impl Diarizer {
@@ -79,7 +82,7 @@ impl Diarizer {
             .map(|i| 0.54 - 0.46 * (i as f64 * 2.0 * std::f64::consts::PI / (FRAME_LEN - 1) as f64).cos())
             .collect();
         let fft = FftPlanner::new().plan_fft_forward(N_FFT);
-        Diarizer { seg, emb, emb_input, filters, window, fft }
+        Diarizer { seg, emb, emb_input, filters, window, fft, prof: [0.0; 3], n_embeds: 0 }
     }
 
     /// The local voices of a stretch of audio (16 kHz), in seconds from its start.
@@ -94,7 +97,10 @@ impl Diarizer {
             }
             let off_s = off as f64 / SR as f64;
             let mut local: [Vec<(f64, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-            for (id, start, end) in self.segment(chunk)? {
+            let t = std::time::Instant::now();
+            let runs = self.segment(chunk)?;
+            self.prof[0] += t.elapsed().as_secs_f64() * 1000.0;
+            for (id, start, end) in runs {
                 if (1..=3).contains(&id) {
                     local[id - 1].push((off_s + start, off_s + end));
                 }
@@ -150,11 +156,16 @@ impl Diarizer {
 
     /// Unit-length voice fingerprint.
     fn embed(&mut self, audio: &[f32]) -> Result<Vec<f32>, Error> {
+        let t = std::time::Instant::now();
         let (feats, frames) = self.fbank(audio);
+        self.prof[1] += t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        self.n_embeds += 1;
         let outs = self.emb.run(ort::inputs![
             self.emb_input.as_str() => Tensor::from_array(([1usize, frames, FB_BINS], feats))?,
         ])?;
         let (_, v) = outs[0].try_extract_tensor::<f32>()?;
+        self.prof[2] += t.elapsed().as_secs_f64() * 1000.0;
         let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
         let norm = if norm > 0.0 { norm } else { 1.0 };
         Ok(v.iter().map(|x| x / norm).collect())

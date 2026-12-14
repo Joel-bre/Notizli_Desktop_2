@@ -299,6 +299,16 @@ function renderRecording() {
   $("rec-meeting").hidden = !r.meeting && !r.not_linked;
   $("rec-meeting-text").textContent = r.meeting ? `For: ${r.meeting} —` : "Not linked to a calendar meeting.";
   $("not-meeting-btn").hidden = !r.meeting;
+  // "On this computer": transcribed during the meeting.
+  const live = S.local && S.local.live && S.local.live.id === r.id ? S.local.live : null;
+  $("rec-live").hidden = !live;
+  if (live) {
+    const behind = Math.round(live.behind_s / 60);
+    $("rec-live").textContent =
+      behind >= 2
+        ? `Transcribing on this computer as you go, ${behind} minutes behind. It catches up after the meeting.`
+        : "Transcribing on this computer as you go. The text is ready soon after you finish.";
+  }
 }
 
 function showCheck(el, id) {
@@ -321,7 +331,7 @@ function renderUploading() {
   if (entry.on_device && !u) {
     if (L.working && L.working[0] === id) {
       const pct = Math.min(100, Math.round(100 * L.working[1]));
-      $("upload-label").textContent = `Transcribing on this computer ${pct}%`;
+      $("upload-label").textContent = L.working_live ? `Finishing the transcript ${pct}%` : `Transcribing on this computer ${pct}%`;
       $("upload-fill").style.width = `${pct}%`;
       $("upload-detail").textContent = "The audio stays on this computer; only the text is sent to Notizli.";
     } else if (L.downloading) {
@@ -408,6 +418,11 @@ function level(peak) {
 setInterval(() => {
   if (S && S.recording) $("timer").textContent = fmtClock(timerBase.ms + (performance.now() - timerBase.at));
 }, 250);
+
+// How far the transcription during the meeting is.
+setInterval(() => {
+  if (S && S.recording && S.local && S.local.live) refresh();
+}, 15000);
 
 // ---- pairing -------------------------------------------------------------------
 

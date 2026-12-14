@@ -86,23 +86,28 @@ fn read_webm(path: &Path) -> Result<(usize, Vec<Vec<f32>>), Error> {
     Ok((SR, conv.finish()?))
 }
 
-/// Interleaved samples at `rate` in, one 16 kHz list per channel out.
-struct Converter {
+/// Interleaved samples at `rate` in, one 16 kHz list per channel out; take
+/// the output as it comes ([`Converter::ready`]) or all at the end.
+pub struct Converter {
     r: FftFixedInOut<f32>,
     n: usize,
     pending: Vec<Vec<f32>>,
     out: Vec<Vec<f32>>,
     frames_in: u64,
     rate: usize,
+    /// The resampler's delay is still at the front of `out`.
+    delayed: bool,
+    /// Samples per channel already handed out by `ready`.
+    taken: usize,
 }
 
 impl Converter {
-    fn new(rate: usize, n: usize) -> Result<Converter, Error> {
+    pub fn new(rate: usize, n: usize) -> Result<Converter, Error> {
         let r = FftFixedInOut::<f32>::new(rate, SR, 1024, n).map_err(|e| Error::Audio(e.to_string()))?;
-        Ok(Converter { r, n, pending: vec![Vec::new(); n], out: vec![Vec::new(); n], frames_in: 0, rate })
+        Ok(Converter { r, n, pending: vec![Vec::new(); n], out: vec![Vec::new(); n], frames_in: 0, rate, delayed: true, taken: 0 })
     }
 
-    fn push(&mut self, interleaved: &[f32]) -> Result<(), Error> {
+    pub fn push(&mut self, interleaved: &[f32]) -> Result<(), Error> {
         for frame in interleaved.chunks_exact(self.n) {
             for (c, v) in frame.iter().enumerate() {
                 self.pending[c].push(*v);
@@ -116,7 +121,7 @@ impl Converter {
         loop {
             let need = self.r.input_frames_next();
             if self.pending[0].len() < need {
-                return Ok(());
+                break;
             }
             let chunk: Vec<Vec<f32>> = self.pending.iter_mut().map(|p| p.drain(..need).collect()).collect();
             let res = self.r.process(&chunk, None).map_err(|e| Error::Audio(e.to_string()))?;
@@ -124,22 +129,40 @@ impl Converter {
                 o.extend_from_slice(&c);
             }
         }
+        let delay = self.r.output_delay();
+        if self.delayed && self.out[0].len() >= delay {
+            for o in &mut self.out {
+                o.drain(..delay);
+            }
+            self.delayed = false;
+        }
+        Ok(())
     }
 
-    fn finish(mut self) -> Result<Vec<Vec<f32>>, Error> {
-        let delay = self.r.output_delay();
+    /// The 16 kHz samples ready so far, one list per channel.
+    pub fn ready(&mut self) -> Vec<Vec<f32>> {
+        if self.delayed {
+            return vec![Vec::new(); self.n];
+        }
+        let out: Vec<Vec<f32>> = self.out.iter_mut().map(std::mem::take).collect();
+        self.taken += out[0].len();
+        out
+    }
+
+    /// End of the input: the rest, so that everything taken adds up to the input's length at 16 kHz.
+    pub fn finish(mut self) -> Result<Vec<Vec<f32>>, Error> {
         let want = (self.frames_in * SR as u64 / self.rate as u64) as usize;
         // Feed silence until the delayed tail has come out.
-        while self.out[0].len() < want + delay {
+        while self.delayed || self.taken + self.out[0].len() < want {
             let need = self.r.input_frames_next();
             for p in &mut self.pending {
                 p.resize(need.max(p.len()), 0.0);
             }
             self.run()?;
         }
+        let keep = want.saturating_sub(self.taken);
         for o in &mut self.out {
-            o.drain(..delay.min(o.len()));
-            o.truncate(want);
+            o.truncate(keep);
         }
         Ok(self.out)
     }
@@ -221,5 +244,20 @@ mod tests {
         assert_eq!(streamed[0].len(), whole[0].len());
         let diff = streamed[0].iter().zip(&whole[0]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(diff < 1e-4, "{diff}");
+
+        // Taking the output as it comes gives the same samples.
+        let mut c = Converter::new(48_000, 2).unwrap();
+        let mut got = vec![Vec::new(), Vec::new()];
+        for piece in inter.chunks(9_600) {
+            c.push(piece).unwrap();
+            for (g, t) in got.iter_mut().zip(c.ready()) {
+                g.extend(t);
+            }
+        }
+        for (g, t) in got.iter_mut().zip(c.finish().unwrap()) {
+            g.extend(t);
+        }
+        assert_eq!(got[0].len(), n / 3);
+        assert_eq!(got[1], streamed[1]);
     }
 }

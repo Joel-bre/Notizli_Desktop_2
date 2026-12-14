@@ -5,6 +5,9 @@
 //!
 //! A recording that starts while a transcription runs stops it (the recording
 //! must not lose sound to a busy processor); it starts again afterwards.
+//!
+//! Recordings made with the models already here are also transcribed during
+//! the meeting (live.rs); then only the end is left when the meeting stops.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,6 +33,10 @@ pub struct LocalState {
     pub working: Mutex<Option<(String, f64)>>,
     /// Set to stop the running transcription (a recording started, the app quits).
     pub cancel: Arc<AtomicBool>,
+    /// Transcription during a meeting (see live.rs).
+    pub live: Mutex<Option<crate::live::LiveJob>>,
+    /// `working` is the end of a transcription made during the meeting.
+    pub working_live: AtomicBool,
 }
 
 #[derive(Serialize)]
@@ -44,6 +51,9 @@ pub struct LocalView {
     pub dl_error: Option<String>,
     /// Being transcribed: recording id and progress 0..1.
     pub working: Option<(String, f64)>,
+    /// Being transcribed during the meeting.
+    pub live: Option<crate::live::LiveView>,
+    pub working_live: bool,
 }
 
 pub fn language(code: Option<&str>) -> Language {
@@ -68,6 +78,8 @@ pub fn view(state: &AppState) -> LocalView {
         dl_total: state.local.dl_total.load(Ordering::Relaxed),
         dl_error: state.local.dl_error.lock().unwrap().clone(),
         working: state.local.working.lock().unwrap().clone(),
+        live: state.local.live.lock().unwrap().as_ref().map(|j| j.view()),
+        working_live: state.local.working_live.load(Ordering::Relaxed),
     }
 }
 
@@ -124,6 +136,9 @@ pub async fn transcribe(app: &AppHandle, meta: &Meta) -> Result<serde_json::Valu
     let lang = language(meta.language.as_deref());
     download(app, lang).await.map_err(Some)?;
 
+    if let Some(t) = from_live(app, meta).await {
+        return Ok(t);
+    }
     let path = state.store.audio_path(&meta.id);
     let dir = models_dir(&state);
     let sides = meta.channel_layout == "mic_remote";
@@ -135,7 +150,7 @@ pub async fn transcribe(app: &AppHandle, meta: &Meta) -> Result<serde_json::Valu
     let ran = tauri::async_runtime::spawn_blocking(move || -> Result<(pipeline::Output, f64), notizli_asr::Error> {
         let audio = audio::load(&path)?;
         let seconds = audio.seconds();
-        let mut engine = Engine::load(&dir, EngineConfig { language: lang, backend: Backend::Cpu, threads: 0, speakers: true })?;
+        let mut engine = Engine::load(&dir, EngineConfig::full(lang, Backend::Cpu, true))?;
         let last = Mutex::new(std::time::Instant::now());
         let progress = |p: f64| {
             let st = app2.state::<AppState>();
@@ -169,12 +184,83 @@ pub async fn transcribe(app: &AppHandle, meta: &Meta) -> Result<serde_json::Valu
         out.lines.len(),
         if s.speakers_failed { ", speakers not separated" } else { "" }
     );
-    Ok(serde_json::json!({
+    Ok(transcript_json(lang, meta, &out, seconds, false))
+}
+
+fn transcript_json(lang: Language, meta: &Meta, out: &pipeline::Output, seconds: f64, live: bool) -> serde_json::Value {
+    serde_json::json!({
         "language": lang.as_str(),
         "duration_sec": (meta.duration_ms as f64 / 1000.0).max(seconds),
         "utterances": out.utterances(),
         "stats": out.stats,
-    }))
+        "live": live,
+    })
+}
+
+/// The transcript made during the meeting, once its last part is done; None:
+/// there is none (or it fell too far behind, or failed), so transcribe the file.
+async fn from_live(app: &AppHandle, meta: &Meta) -> Option<serde_json::Value> {
+    let state = app.state::<AppState>();
+    let job = {
+        let mut slot = state.local.live.lock().unwrap();
+        if slot.as_ref().is_none_or(|j| j.id != meta.id) {
+            return None;
+        }
+        slot.take()?
+    };
+    let v = job.view();
+    // Far behind (a slow computer during a long call): the file, with all processor threads, is quicker.
+    if !job.is_finished() && v.behind_s > (v.recorded_s * 0.5).max(5.0 * 60.0) {
+        log::info!("live transcription of {} was {:.0} s behind at the end: transcribing the file instead", meta.id, v.behind_s);
+        job.cancel();
+        return None;
+    }
+    let lang = language(meta.language.as_deref());
+    let progress = job.progress.clone();
+    state.local.working_live.store(true, Ordering::Relaxed);
+    *state.local.working.lock().unwrap() = Some((meta.id.clone(), 0.0));
+    changed(app);
+    let ticker = {
+        let (app, id) = (app.clone(), meta.id.clone());
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let total = progress.recorded_ms.load(Ordering::Relaxed).max(1) as f64;
+                let p = (progress.done_ms.load(Ordering::Relaxed) as f64 / total).min(0.99);
+                *app.state::<AppState>().local.working.lock().unwrap() = Some((id.clone(), p));
+                changed(&app);
+            }
+        })
+    };
+    let ran = tauri::async_runtime::spawn_blocking(move || job.join()).await;
+    ticker.abort();
+    state.local.working_live.store(false, Ordering::Relaxed);
+    *state.local.working.lock().unwrap() = None;
+    changed(app);
+    match ran {
+        Ok(Ok(out)) => {
+            log::info!("transcribed {} during the meeting: {} lines, {:.0} s left at the end", meta.id, out.lines.len(), v.behind_s);
+            Some(transcript_json(lang, meta, &out, out.stats.audio_s, true))
+        }
+        Ok(Err(e)) => {
+            log::warn!("live transcription of {} failed ({e}): transcribing the file instead", meta.id);
+            None
+        }
+        Err(e) => {
+            log::warn!("live transcription of {} stopped ({e}): transcribing the file instead", meta.id);
+            None
+        }
+    }
+}
+
+/// The recording was thrown away: stop its live transcription.
+pub fn drop_live(state: &AppState, id: &str) {
+    let mut slot = state.local.live.lock().unwrap();
+    if slot.as_ref().is_some_and(|j| j.id == id) {
+        if let Some(j) = slot.take() {
+            j.cancel();
+        }
+    }
 }
 
 /// What is sent to notizli.ch: the recording's fields and the text.
