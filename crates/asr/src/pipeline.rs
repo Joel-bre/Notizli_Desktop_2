@@ -188,6 +188,16 @@ pub fn transcribe(engine: &mut Engine, audio: &Audio, opts: &Options) -> Result<
     }
     result?;
 
+    // Group the voice prints into speakers once, at the end: only the final grouping is used,
+    // and redoing it after every block made long meetings slow (the web page has the same issue).
+    let t = Instant::now();
+    for src in sources.iter_mut().filter(|s| s.diarize) {
+        let (timeline, n) = diar::cluster(&src.items, diar::SIM_THRESHOLD);
+        src.timeline = timeline;
+        src.n_speakers = n;
+    }
+    run.stats.diar_ms += t.elapsed().as_secs_f64() * 1000.0;
+
     let lines = rebuild(&run.finals, &sources);
     (opts.progress)(1.0);
     run.stats.total_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -402,9 +412,6 @@ fn flush_diar(stats: &mut Stats, src: &mut Source, diarizer: &mut Option<&mut Di
                     src.items.push(it);
                 }
             }
-            let (timeline, n) = diar::cluster(&src.items, diar::SIM_THRESHOLD);
-            src.timeline = timeline;
-            src.n_speakers = n;
         }
         Err(e) => {
             log::warn!("speaker separation failed on one block: {e}");
