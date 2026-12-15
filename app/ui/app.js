@@ -394,7 +394,7 @@ function renderRecording() {
   }
   const behind = Math.round(live.behind_s / 60);
   $("rec-live-note").textContent =
-    behind >= 2 ? `${behind} minutes behind, catches up after the meeting` : S.language === "swiss-german" ? "Follows the meeting by about a minute" : "Follows the meeting by a few seconds";
+    behind >= 2 ? `Draft, ${behind} minutes behind. Improved when finished` : "Draft, improved when finished";
   fetchLiveText();
 }
 
@@ -427,7 +427,10 @@ function renderLiveText(lines) {
   if (!paras.length) {
     const p = document.createElement("p");
     p.className = "muted";
-    p.textContent = "The text appears here as people speak.";
+    p.textContent =
+      S && S.language === "swiss-german"
+        ? "The text appears here about a minute after it is said."
+        : "The text appears here a few seconds after it is said.";
     box.replaceChildren(p);
     return;
   }
