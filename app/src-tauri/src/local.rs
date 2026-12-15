@@ -1,7 +1,8 @@
 //! Transcription on this computer (0.6.0): the speech models are downloaded
 //! once from notizli.ch into `<data>/models`; after a recording stops, the
-//! uploader has it transcribed here and sends only the text. The audio is
-//! deleted once notizli.ch has accepted the text, as with a cloud upload.
+//! uploader has it transcribed here and sends only the text. The audio stays
+//! on this computer for 24 hours after that (see core's store.rs), so the
+//! meeting can be transcribed again another way.
 //!
 //! A recording that starts while a transcription runs stops it (the recording
 //! must not lose sound to a busy processor); it starts again afterwards.
@@ -129,12 +130,20 @@ pub async fn download(app: &AppHandle, lang: Language) -> Result<(), String> {
     result
 }
 
+/// Still waiting to be sent (transcribing again can be cancelled meanwhile).
+pub fn queued(state: &AppState, id: &str) -> bool {
+    state.store.get(id).is_some_and(|m| m.status == notizli_core::store::Status::Ready)
+}
+
 /// Transcribe a finished recording here; returns the text to send. Err(None):
 /// stopped by a recording (try again later, not a failure).
 pub async fn transcribe(app: &AppHandle, meta: &Meta) -> Result<serde_json::Value, Option<String>> {
     let state = app.state::<AppState>();
     let lang = language(meta.language.as_deref());
     download(app, lang).await.map_err(Some)?;
+    if !queued(&state, &meta.id) {
+        return Err(None);
+    }
 
     if let Some(t) = from_live(app, meta).await {
         return Ok(t);
@@ -274,6 +283,9 @@ pub fn upload_body(app: &AppHandle, meta: &Meta, transcript: &serde_json::Value)
         "utterances": transcript["utterances"],
         "engine": format!("notizli-desktop {} ({})", app.package_info().version, std::env::consts::OS),
     });
+    if let Some(m) = &meta.meeting_id {
+        body["meeting_id"] = serde_json::json!(m);
+    }
     if let Some(c) = &meta.calendar_ref {
         body["calendar_event_id"] = serde_json::json!(c);
     }

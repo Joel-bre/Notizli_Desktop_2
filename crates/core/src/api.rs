@@ -41,6 +41,9 @@ pub enum ApiError {
     PairingExpired,
     #[error("{0}")]
     PairingRejected(String),
+    /// The server's own plain answer why a meeting can't be transcribed again.
+    #[error("{0}")]
+    Refused(String),
     #[error("Notizli didn't accept the request ({0}).")]
     BadRequest(String),
     #[error("Notizli had a problem ({0}). The recording is kept and will be sent again.")]
@@ -85,6 +88,8 @@ pub struct UploadMeta {
     /// The calendar meeting ("g:…"/"m:…"), or "none" for "Not this meeting";
     /// None lets the server match by `started_at`.
     pub calendar_event_id: Option<String>,
+    /// Transcribing again: the meeting whose text this replaces.
+    pub meeting_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -250,6 +255,9 @@ impl Api {
         if let Some(id) = &meta.calendar_event_id {
             form = form.text("calendar_event_id", id.clone());
         }
+        if let Some(id) = &meta.meeting_id {
+            form = form.text("meeting_id", id.clone());
+        }
         let form = form.part("audio", part);
         let resp = self.http.post(url).bearer_auth(device_token).multipart(form).send().await.map_err(network)?;
         if resp.status().is_success() {
@@ -279,6 +287,37 @@ impl Api {
         Err(match status {
             401 => ApiError::Unauthorized,
             400 | 403 | 404 => ApiError::BadRequest(server_detail(status, &msg)),
+            _ => ApiError::Server(server_detail(status, &msg)),
+        })
+    }
+
+    /// Whether the text of `meeting_id` can be replaced now, by text made on
+    /// this computer ("device") or in the cloud ("cloud"). Asked before any
+    /// work, and because a server without this feature would otherwise make a
+    /// second meeting.
+    pub async fn check_again(&self, device_token: &str, meeting_id: &str, to: &str) -> Result<(), ApiError> {
+        let resp = self
+            .http
+            .post(format!("{}/api/public/recorder/again", self.base))
+            .bearer_auth(device_token)
+            .json(&serde_json::json!({ "meeting_id": meeting_id, "to": to }))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(network)?;
+        let is_json = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.contains("json"));
+        if resp.status().is_success() && is_json {
+            return Ok(());
+        }
+        let status = resp.status().as_u16();
+        // A site without the route answers with its own "not found" page.
+        if !is_json && (status == 404 || status == 405 || status < 400) {
+            return Err(ApiError::Refused("Notizli can't transcribe a meeting again yet. Try later.".into()));
+        }
+        let (status, msg) = read_error(resp).await;
+        Err(match status {
+            401 => ApiError::Unauthorized,
+            400..=499 if !msg.is_empty() => ApiError::Refused(msg),
             _ => ApiError::Server(server_detail(status, &msg)),
         })
     }
@@ -401,7 +440,7 @@ mod tests {
         let file = dir.join("rec.webm");
         std::fs::write(&file, vec![7u8; 300_000]).unwrap();
         let api = Api::new(&srv.url());
-        let meta = UploadMeta { title: "Weekly".into(), started_at: "2026-09-26T08:00:00Z".into(), channel_layout: "mic_remote".into(), calendar_event_id: None };
+        let meta = UploadMeta { title: "Weekly".into(), started_at: "2026-09-26T08:00:00Z".into(), channel_layout: "mic_remote".into(), calendar_event_id: None, meeting_id: None };
         let sent = Arc::new(AtomicU64::new(0));
         let ok = api.upload(None, "tok", &file, "audio/webm", &meta, sent.clone()).await.unwrap();
         assert_eq!(ok.meeting_id, "m-1");
@@ -467,11 +506,35 @@ mod tests {
             started_at: "2026-10-14T13:03:00Z".into(),
             channel_layout: "mic_remote".into(),
             calendar_event_id: Some("m:AAMk1=/+x".into()),
+            meeting_id: Some("m-2".into()),
         };
         api.upload(None, "tok", &file, "audio/webm", &meta, Arc::new(AtomicU64::new(0))).await.unwrap();
         let body = srv.requests()[0].body_text();
         assert!(body.contains("name=\"calendar_event_id\"\r\n\r\nm:AAMk1=/+x"), "{body}");
+        assert!(body.contains("name=\"meeting_id\"\r\n\r\nm-2"));
         assert!(body.contains("name=\"title\"\r\n\r\nZoom call — 14 Oct 2026, 15:03"));
+    }
+
+    #[tokio::test]
+    async fn asks_before_transcribing_again() {
+        let srv = TestServer::start(vec![
+            Reply::json(200, r#"{"ok":true}"#),
+            Reply::json(409, r#"{"error":"The minutes are still being written."}"#),
+            Reply::html(404, "<html>Not found</html>"),
+            Reply::html(200, "<html>the website</html>"),
+            Reply::json(401, r#"{"error":"Invalid token"}"#),
+        ])
+        .await;
+        let api = Api::new(&srv.url());
+        api.check_again("tok", "m1", "cloud").await.unwrap();
+        assert_eq!(api.check_again("tok", "m1", "device").await, Err(ApiError::Refused("The minutes are still being written.".into())));
+        for _ in 0..2 {
+            let e = api.check_again("tok", "m1", "device").await.unwrap_err();
+            assert!(matches!(&e, ApiError::Refused(m) if m.contains("yet")), "{e:?}");
+        }
+        assert_eq!(api.check_again("tok", "m1", "device").await, Err(ApiError::Unauthorized));
+        assert_eq!(srv.requests()[0].path, "/api/public/recorder/again");
+        assert!(srv.requests()[0].body_text().contains("cloud"));
     }
 
     #[tokio::test]

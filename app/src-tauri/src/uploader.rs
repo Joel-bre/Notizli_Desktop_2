@@ -1,6 +1,7 @@
 //! Uploads waiting recordings: at start, after each recording, every minute
 //! (for the ones whose back-off has passed), and on "Upload now".
-//! A file is deleted only after the server answered 202.
+//! After the server answered 202 the sound stays for 24 hours (or is deleted
+//! right away, see Settings); this loop also deletes it when its time is over.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -15,6 +16,7 @@ use crate::state::AppState;
 pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
+            expire_sound(&app, false);
             upload_due(&app).await;
             let state = app.state::<AppState>();
             tokio::select! {
@@ -23,6 +25,18 @@ pub fn spawn(app: AppHandle) {
             }
         }
     });
+}
+
+/// Delete the sound of sent recordings whose time is over (`all`: of every one).
+pub fn expire_sound(app: &AppHandle, all: bool) {
+    let state = app.state::<AppState>();
+    let mut busy: Vec<String> = state.upload.current.lock().unwrap().iter().cloned().collect();
+    busy.extend(state.local.working.lock().unwrap().iter().map(|(id, _)| id.clone()));
+    let gone = state.store.expire(now_unix(), all, &busy);
+    if !gone.is_empty() {
+        log::info!("deleted the sound of {}", gone.join(", "));
+        changed(app);
+    }
 }
 
 async fn upload_due(app: &AppHandle) {
@@ -71,6 +85,7 @@ async fn upload_one(app: &AppHandle, token: &str, id: String) -> bool {
         started_at: meta.started_at.clone(),
         channel_layout: meta.channel_layout.clone(),
         calendar_event_id: meta.calendar_ref.clone(),
+        meeting_id: meta.meeting_id.clone(),
     };
     let result = state.api.upload(upload_url.as_deref(), token, &path, &meta.mime, &fields, state.upload.sent.clone()).await;
     ticker.abort();
@@ -90,7 +105,11 @@ async fn send_text(app: &AppHandle, token: &str, id: String) -> bool {
             if state.is_recording() {
                 return true; // after the recording
             }
-            match crate::local::transcribe(app, &meta).await {
+            let made = crate::local::transcribe(app, &meta).await;
+            if !crate::local::queued(&state, &id) {
+                return true; // cancelled meanwhile
+            }
+            match made {
                 Ok(t) => {
                     let tmp = saved.with_extension("json.tmp");
                     if let Err(e) = std::fs::write(&tmp, serde_json::to_vec(&t).unwrap_or_default()).and_then(|_| std::fs::rename(&tmp, &saved)) {
@@ -99,7 +118,7 @@ async fn send_text(app: &AppHandle, token: &str, id: String) -> bool {
                     t
                 }
                 Err(None) => {
-                    log::info!("transcription of {id} paused for a recording");
+                    log::info!("transcription of {id} paused");
                     return true;
                 }
                 Err(Some(message)) => {
@@ -123,14 +142,18 @@ async fn send_text(app: &AppHandle, token: &str, id: String) -> bool {
     settle(app, id, meta, result)
 }
 
-/// After an upload (audio or text): forget the recording, or keep it and say why.
+/// After an upload (audio or text): keep only the sound for a day, or keep it all and say why.
 fn settle(app: &AppHandle, id: String, mut meta: notizli_core::store::Meta, result: Result<api::Uploaded, ApiError>) -> bool {
     let state = app.state::<AppState>();
     let keep_going = match result {
         Ok(done) => {
             log::info!("uploaded {} as meeting {}", id, done.meeting_id);
-            if let Err(e) = state.store.accepted(&id) {
-                log::warn!("uploaded, but could not delete the local copy: {e}");
+            let (account, hours) = {
+                let s = state.settings.lock().unwrap();
+                (s.paired_email.clone(), s.keep_sound_hours)
+            };
+            if let Err(e) = state.store.accepted(&id, &done.meeting_id, account, u64::from(hours) * 3600) {
+                log::warn!("uploaded, but could not update the local copy: {e}");
             }
             *state.upload.last_done.lock().unwrap() = Some((id.clone(), done.meeting_id.clone(), meta.title.clone()));
             let _ = app.emit(
@@ -141,8 +164,13 @@ fn settle(app: &AppHandle, id: String, mut meta: notizli_core::store::Meta, resu
         }
         Err(e) => {
             let (kind, message) = upload_error_view(&e);
+            let again = meta.again();
             log::warn!("upload of {id} failed ({kind}): {e:?}");
             match e {
+                // Transcribing again, and Notizli won't take it: the text there stays.
+                _ if meta.again() && !e.retryable() && e != ApiError::Unauthorized => {
+                    let _ = state.store.undo_again(&id, Some(message.clone()));
+                }
                 ApiError::Unauthorized => {
                     meta.last_error = Some(message.clone());
                     let _ = state.store.save(&meta);
@@ -160,7 +188,7 @@ fn settle(app: &AppHandle, id: String, mut meta: notizli_core::store::Meta, resu
                     let _ = state.store.save(&meta);
                 }
             }
-            let _ = app.emit("upload", serde_json::json!({ "id": id, "phase": "failed", "kind": kind, "error": message, "title": meta.title }));
+            let _ = app.emit("upload", serde_json::json!({ "id": id, "phase": "failed", "kind": kind, "error": message, "title": meta.title, "again": again }));
             !matches!(kind, "unauthorized")
         }
     };

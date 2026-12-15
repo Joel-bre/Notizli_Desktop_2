@@ -148,8 +148,13 @@ computer only). The choice is fixed per recording when it starts.
   and checked against sizes and SHA-256 in `crates/asr/src/models.rs`.
 - After Stop, the uploader transcribes the saved WebM here (processor only),
   keeps the text as `unsent/<id>.transcript.json`, and sends it to
-  `POST /api/public/recorder/transcript` (JSON, device token). The audio is
-  deleted only once that answered 202, as with a cloud upload.
+  `POST /api/public/recorder/transcript` (JSON, device token). The text
+  shows in the window while the meeting runs (memory only).
+- After the 202 the sound stays in `unsent/` for 24 hours (status `sent`; a
+  setting deletes it right away), for cloud recordings too. "Transcribe again"
+  sends new text, or the sound for the cloud, with the `meeting_id` it
+  replaces; `POST /api/public/recorder/again` is asked first, so a server
+  without the feature never makes a second meeting.
 - A recording that starts while a transcription runs stops it; it starts again
   after the recording.
 - Measured on an M-series Mac: 26–46x real time (an hour of meeting in about

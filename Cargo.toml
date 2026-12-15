@@ -6,7 +6,7 @@ members = ["crates/engine", "crates/core", "crates/asr", "crates/rec-cli", "app/
 default-members = ["crates/engine", "crates/core", "crates/asr", "crates/rec-cli"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 license = "UNLICENSED"
 publish = false

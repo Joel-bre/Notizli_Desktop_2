@@ -1,9 +1,11 @@
 //! Recordings on disk until the server has accepted them.
 //!
 //! `<data>/unsent/<id>.webm` is the audio, `<id>.json` its metadata and
-//! `<id>.health.json` the engine's health report. A recording is deleted only
-//! after the server answered 202; its health report then moves to `logs/`
-//! (the last 30 are kept).
+//! `<id>.health.json` the engine's health report. Once the server answered 202
+//! the health report moves to `logs/` (the last 30 are kept) and the sound
+//! stays for 24 hours (status Sent), so the meeting can be transcribed again
+//! another way; `expire` then deletes it. With "Delete right away" in
+//! Settings it is deleted at once.
 
 use std::fs;
 use std::io;
@@ -26,6 +28,15 @@ pub enum Status {
     Ready,
     /// Rejected as over the server's size limit: kept, not retried.
     TooLarge,
+    /// The server has it; only the sound is kept, until `kept_until`.
+    Sent,
+}
+
+/// How a recording is (or was) transcribed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Method {
+    pub transcribe: Option<String>,
+    pub language: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -66,9 +77,37 @@ pub struct Meta {
     /// "any" or "swiss-german".
     #[serde(default)]
     pub language: Option<String>,
+    /// The meeting on notizli.ch, once accepted. A recording that is Ready
+    /// and has one is being transcribed again: it replaces that meeting's text.
+    #[serde(default)]
+    pub meeting_id: Option<String>,
+    /// Unix time at which the sound is deleted, once accepted.
+    #[serde(default)]
+    pub kept_until: Option<u64>,
+    /// The account that has the meeting.
+    #[serde(default)]
+    pub account: Option<String>,
+    /// While transcribing again: how the text on notizli.ch was made.
+    #[serde(default)]
+    pub before: Option<Method>,
 }
 
 impl Meta {
+    pub fn method(&self) -> Method {
+        Method { transcribe: self.transcribe.clone(), language: self.language.clone() }
+    }
+
+    fn set_method(&mut self, m: Method) {
+        self.transcribe = m.transcribe;
+        self.language = m.language;
+    }
+
+    /// Being transcribed again (the meeting is already on notizli.ch).
+    pub fn again(&self) -> bool {
+        self.meeting_id.is_some() && self.status != Status::Sent
+    }
+
+
     pub fn on_device(&self) -> bool {
         self.transcribe.as_deref() == Some("device")
     }
@@ -153,6 +192,10 @@ impl Store {
             calendar_line: None,
             transcribe: None,
             language: None,
+            meeting_id: None,
+            kept_until: None,
+            account: None,
+            before: None,
         };
         self.save(&meta)?;
         Ok(meta)
@@ -170,7 +213,7 @@ impl Store {
         serde_json::from_slice(&data).ok()
     }
 
-    /// Everything not yet accepted by the server, oldest first.
+    /// Every recording on this computer, oldest first (also the sent ones whose sound is kept).
     pub fn list(&self) -> Vec<Meta> {
         let mut out: Vec<Meta> = fs::read_dir(&self.unsent)
             .into_iter()
@@ -189,16 +232,79 @@ impl Store {
         out
     }
 
-    /// The server accepted the recording: delete it, keep its health report.
-    pub fn accepted(&self, id: &str) -> io::Result<()> {
+    /// The server accepted the recording as `meeting_id`: keep its sound for
+    /// `keep_secs` more (0: delete it now), and its health report in the logs.
+    /// Transcribing again doesn't make it stay longer.
+    pub fn accepted(&self, id: &str, meeting_id: &str, account: Option<String>, keep_secs: u64) -> io::Result<()> {
         let health = self.health_path(id);
         if health.exists() {
             let _ = fs::rename(&health, self.logs.join(format!("{id}.health.json")));
             self.prune_logs();
         }
+        if let Some(mut meta) = self.get(id).filter(|_| keep_secs > 0) {
+            let until = meta.kept_until.unwrap_or_else(|| now_unix() + keep_secs);
+            if until > now_unix() {
+                meta.status = Status::Sent;
+                meta.meeting_id = Some(meeting_id.to_string());
+                meta.account = account;
+                meta.kept_until = Some(until);
+                meta.before = None;
+                meta.attempts = 0;
+                meta.last_error = None;
+                meta.retry_after = 0;
+                self.save(&meta)?;
+                let _ = fs::remove_file(self.transcript_path(id));
+                return Ok(());
+            }
+        }
         let _ = fs::remove_file(self.transcript_path(id));
         fs::remove_file(self.audio_path(id))?;
         fs::remove_file(self.meta_path(id))
+    }
+
+    /// Queue a sent recording to be transcribed again as `method`.
+    pub fn again(&self, id: &str, method: Method) -> io::Result<Meta> {
+        let gone = || io::Error::new(io::ErrorKind::NotFound, "the sound of this recording is no longer on this computer");
+        let mut meta = self.get(id).filter(|m| m.status == Status::Sent && m.meeting_id.is_some()).ok_or_else(gone)?;
+        if !self.audio_path(id).exists() {
+            return Err(gone());
+        }
+        let _ = fs::remove_file(self.transcript_path(id));
+        meta.before = Some(meta.method());
+        meta.set_method(method);
+        meta.status = Status::Ready;
+        meta.attempts = 0;
+        meta.last_error = None;
+        meta.retry_after = 0;
+        self.save(&meta)?;
+        Ok(meta)
+    }
+
+    /// Transcribing again was cancelled or refused: the text on notizli.ch
+    /// stays, and so does the sound until its time.
+    pub fn undo_again(&self, id: &str, why: Option<String>) -> io::Result<()> {
+        let Some(mut meta) = self.get(id).filter(Meta::again) else { return Ok(()) };
+        let _ = fs::remove_file(self.transcript_path(id));
+        if let Some(m) = meta.before.take() {
+            meta.set_method(m);
+        }
+        meta.status = Status::Sent;
+        meta.attempts = 0;
+        meta.retry_after = 0;
+        meta.last_error = why;
+        self.save(&meta)
+    }
+
+    /// Delete the sound whose time is over (`all`: every sent recording's),
+    /// except of the recordings in `busy`. Returns the deleted ids.
+    pub fn expire(&self, now: u64, all: bool, busy: &[String]) -> Vec<String> {
+        self.list()
+            .into_iter()
+            .filter(|m| m.meeting_id.is_some() && !busy.contains(&m.id))
+            .filter(|m| m.kept_until.is_none_or(|t| t <= now) || (all && m.status == Status::Sent))
+            .filter(|m| self.discard(&m.id).is_ok())
+            .map(|m| m.id)
+            .collect()
     }
 
     /// Delete a recording on the user's request.
@@ -273,11 +379,58 @@ mod tests {
         s.save(&a).unwrap();
         assert_eq!(s.list().len(), 2);
         assert_eq!(s.get(&a.id).unwrap().status, Status::Ready);
-        s.accepted(&a.id).unwrap();
+        s.accepted(&a.id, "m1", None, 0).unwrap();
         assert_eq!(s.list().len(), 1);
         assert!(!s.transcript_path(&a.id).exists());
         s.discard(&b.id).unwrap();
         assert!(s.list().is_empty());
+    }
+
+    #[test]
+    fn a_sent_recording_keeps_its_sound_until_its_time() {
+        let (s, _) = store("kept");
+        let mut m = s.create("Weekly", OffsetDateTime::now_utc()).unwrap();
+        m.status = Status::Ready;
+        m.transcribe = Some("device".into());
+        m.language = Some("swiss-german".into());
+        s.save(&m).unwrap();
+        fs::write(s.audio_path(&m.id), b"x").unwrap();
+        fs::write(s.transcript_path(&m.id), b"{}").unwrap();
+        s.accepted(&m.id, "m1", Some("a@example.com".into()), 86_400).unwrap();
+        let sent = s.get(&m.id).unwrap();
+        assert_eq!((sent.status, sent.meeting_id.as_deref()), (Status::Sent, Some("m1")));
+        assert!(!s.transcript_path(&m.id).exists() && s.audio_path(&m.id).exists());
+        let until = sent.kept_until.unwrap();
+        assert!(s.expire(until - 1, false, &[]).is_empty());
+
+        // Again, another way; refused: back to how it was.
+        let any = Method { transcribe: Some("device".into()), language: Some("any".into()) };
+        assert!(s.again(&m.id, any.clone()).unwrap().again());
+        assert!(s.again(&m.id, any.clone()).is_err(), "already queued");
+        s.undo_again(&m.id, Some("no".into())).unwrap();
+        let back = s.get(&m.id).unwrap();
+        assert_eq!((back.status, back.language.as_deref(), back.last_error.as_deref()), (Status::Sent, Some("swiss-german"), Some("no")));
+
+        // Again, accepted: the new method, and no extra time.
+        s.again(&m.id, any).unwrap();
+        s.accepted(&m.id, "m1", None, 999_999).unwrap();
+        let done = s.get(&m.id).unwrap();
+        assert_eq!((done.language.as_deref(), done.kept_until, done.before), (Some("any"), Some(until), None));
+
+        assert!(s.expire(until, false, std::slice::from_ref(&m.id)).is_empty(), "busy");
+        assert_eq!(s.expire(until, false, &[]), vec![m.id.clone()]);
+        assert!(!s.audio_path(&m.id).exists() && s.list().is_empty());
+    }
+
+    #[test]
+    fn only_sent_recordings_expire() {
+        let (s, _) = store("expire");
+        let mut m = s.create("Not sent", OffsetDateTime::now_utc()).unwrap();
+        m.status = Status::Ready;
+        s.save(&m).unwrap();
+        assert!(s.expire(u64::MAX, true, &[]).is_empty());
+        assert!(s.again(&m.id, m.method()).is_err());
+        assert_eq!(s.list().len(), 1);
     }
 
     #[test]

@@ -7,15 +7,20 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const $ = (id) => document.getElementById(id);
-const screens = ["s-unpaired", "s-idle", "s-starting", "s-recording", "s-uploading", "s-done", "s-error"];
+const screens = ["s-unpaired", "s-idle", "s-settings", "s-starting", "s-recording", "s-uploading", "s-done", "s-error"];
 
 let S = null; // last state from Rust
 // What the window is doing beyond the Rust state: null (follow state),
-// "starting", "recordUnpaired", {uploading: id}, {done: view}, {error: view}.
+// "starting", "recordUnpaired", "settings", {uploading: id}, {done: view}, {error: view}.
 let mode = null;
 let timerBase = { ms: 0, at: 0 };
 let micsLoaded = false;
 let shownMeetingId = null; // the meeting the tick-box offers
+let renaming = false; // "Rename": the title field shows under a calendar meeting
+let micName = ""; // the microphone in use, for the line under "Start recording"
+let liveVersion = 0; // the transcript text the window has (see live.rs)
+let before = null; // the screen "Done" in Settings goes back to
+let againFor = null; // the recording the "Transcribe again" choice was made for
 // What the engine said about the last recording: {id, ok, text}.
 let lastCheck = null;
 // Recordings transcribed on this computer (for the wording after they are sent).
@@ -25,6 +30,22 @@ const onDevice = new Set();
 
 function show(id) {
   for (const s of screens) $(s).hidden = s !== id;
+  $("settings-btn").hidden = !S || !(id === "s-idle" || id === "s-done" || id === "s-unpaired");
+  $("settings-done-btn").hidden = id !== "s-settings";
+  $("account").hidden = id === "s-settings";
+}
+
+// "tomorrow, 15:12"
+function fmtUntil(unix) {
+  const d = new Date(unix * 1000);
+  const time = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  const days = Math.round((new Date(d).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 86400000);
+  return `${days <= 0 ? "today" : days === 1 ? "tomorrow" : d.toLocaleDateString()}, ${time}`;
+}
+
+function fmtMinutes(ms) {
+  const m = Math.max(1, Math.ceil(ms / 60000));
+  return `${m} ${m === 1 ? "minute" : "minutes"}`;
 }
 
 function fmtClock(ms) {
@@ -109,7 +130,8 @@ function refreshSoon() {
 
 function render() {
   if (!S) return;
-  $("version").textContent = `Notizli ${S.version}`;
+  $("version").textContent = `Version ${S.version}`;
+  $("account").textContent = S.paired ? S.email || S.label || "" : "";
   $("update-banner").hidden = !S.update_ready || !!S.recording;
   $("update-text").textContent = S.update_ready ? `Notizli ${S.update_ready} is ready.` : "";
   renderUnsent();
@@ -120,7 +142,15 @@ function render() {
     return show("s-recording");
   }
   if (mode === "starting") return show("s-starting");
+  if (mode === "settings") {
+    renderSettings();
+    return show("s-settings");
+  }
   if (mode && mode.uploading) return renderUploading();
+  if (mode && mode.again) {
+    const k = S.kept.find((x) => x.id === mode.again);
+    mode = k ? { done: { id: k.id, meeting_id: k.meeting_id, title: k.title, earlier: true } } : null;
+  }
   if (mode && mode.done) return renderDone(mode.done);
   if (mode && mode.error) return renderError(mode.error);
 
@@ -133,7 +163,8 @@ function render() {
 }
 
 function renderUnsent() {
-  const list = S.unsent || [];
+  // The one on the "sending" screen is shown there.
+  const list = (S.unsent || []).filter((r) => !(mode && mode.uploading === r.id));
   for (const box of document.querySelectorAll("[data-unsent]")) {
     box.hidden = list.length === 0;
     box.replaceChildren();
@@ -141,12 +172,10 @@ function renderUnsent() {
     const head = document.createElement("div");
     head.className = "unsent-head";
     const text = document.createElement("span");
-    const uploading = S.upload ? " — uploading now" : "";
-    text.textContent =
-      (list.length === 1 ? "1 recording hasn't uploaded yet" : `${list.length} recordings haven't uploaded yet`) + uploading;
+    text.textContent = list.length === 1 ? "1 recording is waiting" : `${list.length} recordings are waiting`;
     const actions = document.createElement("span");
     actions.className = "unsent-actions";
-    if (S.paired) actions.append(linkButton("Upload now", () => invoke("upload_now", { id: null }).then(() => toast("Uploading…"))));
+    if (S.paired) actions.append(linkButton("Try now", () => invoke("upload_now", { id: null }).then(() => toast("Trying now…"))));
     actions.append(linkButton("Show files", () => invoke("show_in_folder", { id: null }).catch((e) => toast(errText(e)))));
     head.append(text, actions);
     const ul = document.createElement("ul");
@@ -162,6 +191,7 @@ function renderUnsent() {
       if (S.upload && S.upload.id === r.id && S.upload.total) bits.push(`uploading ${Math.round((100 * S.upload.sent) / S.upload.total)}%`);
       const w = S.local && S.local.working;
       if (w && w[0] === r.id) bits.push(`transcribing on this computer ${Math.round(100 * w[1])}%`);
+      else if (r.again) bits.push("to be transcribed again");
       else if (r.on_device) bits.push("transcribed on this computer");
       meta.textContent = bits.filter(Boolean).join(" · ");
       li.append(t, meta);
@@ -178,9 +208,10 @@ function renderUnsent() {
       }
       const act = document.createElement("div");
       act.className = "item-actions";
-      if (S.paired && r.status === "ready") act.append(linkButton("Upload", () => invoke("upload_now", { id: r.id }).then(() => toast("Uploading…"))));
+      if (S.paired && r.status === "ready") act.append(linkButton("Try now", () => invoke("upload_now", { id: r.id }).then(() => toast("Trying now…"))));
       act.append(linkButton("Save a copy…", () => saveCopy(r.id)));
-      act.append(
+      if (r.again) act.append(linkButton("Keep the old text", () => cancelAgain(r.id)));
+      else act.append(
         linkButton("Delete", async () => {
           const ok = await confirmDialog({
             title: "Delete this recording?",
@@ -206,62 +237,108 @@ function linkButton(label, onClick) {
 }
 
 function renderIdle() {
-  $("paired-row").hidden = !S.paired;
   $("unpaired-banner").hidden = S.paired;
-  $("unpair-btn").hidden = !S.paired;
-  $("paired-label").textContent = S.email ? `Paired — ${S.email}` : `Paired — ${S.label || "this computer"}`;
+  $("platform-hint").hidden = S.os !== "macos" || S.paired;
   $("platform-hint").textContent =
-    S.os === "macos"
-      ? "The first time you record, macOS asks to allow the Microphone and System Audio Recording. Both are needed to record the two sides."
-      : "Nothing to set up: Notizli records your microphone and the speaker your meeting app plays on.";
-  $("ask-on-calls").checked = S.ask_on_calls;
-  $("echo-cancellation").checked = S.echo_cancellation;
-  $("open-at-login").checked = S.open_at_login;
+    "The first time you record, macOS asks to allow the Microphone and System Audio Recording. Both are needed to record the two sides.";
   renderTranscription();
   if (!micsLoaded) loadMics();
+  $("mic-line").textContent = micName || "default";
   const cal = S.calendar;
   const nowId = cal && cal.now ? cal.now.id : null;
   if (nowId !== shownMeetingId) {
     // A different meeting is on: offer it ticked again.
     shownMeetingId = nowId;
+    renaming = false;
     $("meeting-tick").checked = true;
   }
   $("meeting-choice").hidden = !nowId;
   $("meeting-line").textContent = nowId ? cal.now.line : "";
+  renderTitleField();
   $("next-meeting").hidden = !(cal && cal.next);
   $("next-meeting").textContent = cal && cal.next ? `Next meeting: ${cal.next}` : "";
   $("connect-calendar").hidden = !(cal && cal.connect);
+  renderRecent();
+}
+
+// With a calendar meeting ticked, its name is used unless "Rename" was pressed.
+function renderTitleField() {
+  const named = !!shownMeetingId && $("meeting-tick").checked;
+  $("title-field").hidden = named && !renaming;
+  $("rename-btn").hidden = !named || renaming;
+}
+
+// Sent recordings whose sound is still here.
+function renderRecent() {
+  const list = S.kept || [];
+  $("recent").hidden = list.length === 0;
+  $("recent-list").replaceChildren(
+    ...list.slice(0, 5).map((r) => {
+      const li = document.createElement("li");
+      const text = document.createElement("span");
+      const t = document.createElement("strong");
+      t.textContent = r.title;
+      const sub = document.createElement("small");
+      sub.textContent = r.last_error
+        ? `Transcribing again didn't work: ${r.last_error}`
+        : `${fmtDate(r.started_at)}. Sound kept until ${fmtUntil(r.kept_until)}`;
+      text.append(t, sub);
+      li.append(
+        text,
+        linkButton("Transcribe again", () => {
+          mode = { done: { id: r.id, meeting_id: r.meeting_id, title: r.title, earlier: true } };
+          render();
+        }),
+      );
+      return li;
+    }),
+  );
+}
+
+function modelsText(L) {
+  if (L.downloading) return `Downloading the speech models: ${fmtSize(L.dl_done)} of ${fmtSize(L.dl_total)}. You can already record.`;
+  if (L.dl_error) return L.dl_error;
+  if (!L.models_ready) return `The speech models (${fmtSize(L.models_missing)}) download once. Then everything runs on this computer.`;
+  return "";
 }
 
 function renderTranscription() {
-  $("transcribe-on").value = S.transcribe_on === "device" ? "device" : "cloud";
-  $("language").value = S.language === "swiss-german" ? "swiss-german" : "any";
-  const L = S.local || {};
+  const swiss = S.language === "swiss-german";
   const device = S.transcribe_on === "device";
-  $("models-line").hidden = !device;
-  if (!device) return;
-  let text = "";
-  let button = null;
-  if (L.downloading) {
-    text = `Downloading the speech models: ${fmtSize(L.dl_done)} of ${fmtSize(L.dl_total)}.`;
-  } else if (L.dl_error) {
-    text = L.dl_error;
-    button = "Try again";
-  } else if (!L.models_ready) {
-    text = `The speech models (${fmtSize(L.models_missing)}) download once, then everything runs on this computer.`;
-    button = "Download now";
-  } else {
-    text = "Speech models ready. Recordings are transcribed here after you stop; only the text goes to Notizli.";
+  for (const b of document.querySelectorAll("[data-lang]")) b.setAttribute("aria-pressed", String((b.dataset.lang === "swiss-german") === swiss));
+  for (const b of document.querySelectorAll("[data-place]")) {
+    const cloud = b.dataset.place === "cloud";
+    b.setAttribute("aria-pressed", String(cloud !== device));
+    b.disabled = cloud && swiss;
   }
+  $("place-tip").hidden = !swiss;
+  $("cloud-price").textContent = swiss ? "" : "Uses your hours";
+  $("cloud-text").textContent = swiss ? "Swiss German is transcribed on this computer only." : "The sound is uploaded, and deleted there within 24 hours.";
+  const L = S.local || {};
+  const text = device ? modelsText(L) : "";
+  $("models-line").hidden = !text;
   $("models-text").textContent = text;
-  $("models-btn").hidden = !button;
-  if (button) $("models-btn").textContent = button;
+  $("models-btn").hidden = L.downloading || L.models_ready;
+  $("models-btn").textContent = L.dl_error ? "Try again" : "Download now";
+  $("models-track").hidden = !L.downloading;
+  $("models-fill").style.width = L.dl_total ? `${Math.min(100, (100 * L.dl_done) / L.dl_total)}%` : "0%";
 }
 
-function setTranscription() {
-  invoke("set_transcription", { on: $("transcribe-on").value, language: $("language").value })
+function setTranscription(on, language) {
+  invoke("set_transcription", { on, language })
     .then(refresh)
     .catch((e) => toast(errText(e)));
+}
+
+function renderSettings() {
+  $("ask-on-calls").checked = S.ask_on_calls;
+  $("echo-cancellation").checked = S.echo_cancellation;
+  $("open-at-login").checked = S.open_at_login;
+  $("keep-sound").value = String(S.keep_sound_hours);
+  $("set-models").textContent = modelsText(S.local || {}) || `Ready for ${S.language === "swiss-german" ? "Swiss German" : "any language"}`;
+  $("set-account").hidden = !S.paired;
+  $("set-email").textContent = S.email || S.label || "Paired";
+  if (!micsLoaded) loadMics();
 }
 
 async function loadMics() {
@@ -283,6 +360,9 @@ async function loadMics() {
       sel.append(o);
     }
     sel.value = mics.some((m) => m.id === current) ? current : "";
+    const used = mics.find((m) => m.id === sel.value) || defMic;
+    micName = used ? used.name : "";
+    $("mic-line").textContent = micName || "default";
   } catch (e) {
     console.warn("microphones", e);
   }
@@ -291,24 +371,86 @@ async function loadMics() {
 function renderRecording() {
   const r = S.recording;
   timerBase = { ms: r.elapsed_ms, at: performance.now() };
+  const both = r.layout === "mic_remote";
   $("rec-title").textContent = r.title;
-  $("rec-label").textContent = r.layout === "mic_remote" ? "Recording — both sides" : "Recording — microphone only";
+  $("rec-label").textContent = both ? "Recording both sides" : "Recording, microphone only";
   $("mic-name").textContent = r.labels.microphone || "";
-  $("other-name").textContent = r.layout === "mic_remote" ? (r.labels.hearing ? `Hearing: ${r.labels.hearing}` : "") : "Not recorded";
+  $("other-name").textContent = both ? r.labels.hearing || "" : "Not recorded";
   $("silent-warning").hidden = !r.labels.warning;
   $("rec-meeting").hidden = !r.meeting && !r.not_linked;
-  $("rec-meeting-text").textContent = r.meeting ? `For: ${r.meeting} —` : "Not linked to a calendar meeting.";
+  $("rec-meeting-text").textContent = r.meeting ? `For: ${r.meeting}.` : "Not linked to a calendar meeting.";
   $("not-meeting-btn").hidden = !r.meeting;
   // "On this computer": transcribed during the meeting.
-  const live = S.local && S.local.live && S.local.live.id === r.id ? S.local.live : null;
+  const L = S.local || {};
+  const live = L.live && L.live.id === r.id ? L.live : null;
   $("rec-live").hidden = !live;
-  if (live) {
-    const behind = Math.round(live.behind_s / 60);
-    $("rec-live").textContent =
-      behind >= 2
-        ? `Transcribing on this computer as you go, ${behind} minutes behind. It catches up after the meeting.`
-        : "Transcribing on this computer as you go. The text is ready soon after you finish.";
+  $("rec-later").hidden = !!live;
+  if (!live) {
+    $("rec-later").textContent =
+      S.transcribe_on === "device"
+        ? "The text is made on this computer after you finish."
+        : "The text is made in the cloud after you finish.";
+    return;
   }
+  const behind = Math.round(live.behind_s / 60);
+  $("rec-live-note").textContent =
+    behind >= 2 ? `${behind} minutes behind, catches up after the meeting` : S.language === "swiss-german" ? "Follows the meeting by about a minute" : "Follows the meeting by a few seconds";
+  fetchLiveText();
+}
+
+// The transcript so far. Stays at the end unless the user scrolled up.
+async function fetchLiveText() {
+  let t;
+  try {
+    t = await invoke("live_text", { version: liveVersion });
+  } catch {
+    return;
+  }
+  if (t) {
+    liveVersion = t.version;
+    renderLiveText(t.lines);
+  }
+}
+
+const SIDES = { you: "You", call: "Other side" };
+
+function renderLiveText(lines) {
+  const box = $("rec-live-text");
+  const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  // Sentences of the same side in a row make one paragraph, up to a minute.
+  const paras = [];
+  for (const l of lines) {
+    const last = paras[paras.length - 1];
+    if (last && last.side === l.side && l.start - last.start < 60) last.text += ` ${l.text}`;
+    else paras.push({ ...l });
+  }
+  if (!paras.length) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "The text appears here as people speak.";
+    box.replaceChildren(p);
+    return;
+  }
+  box.replaceChildren(
+    ...paras.map((p) => {
+      const div = document.createElement("div");
+      div.className = "line";
+      const who = document.createElement("p");
+      who.className = "who";
+      if (SIDES[p.side]) {
+        const b = document.createElement("b");
+        b.className = p.side;
+        b.textContent = SIDES[p.side];
+        who.append(b);
+      }
+      who.append(fmtClock(p.start * 1000));
+      const text = document.createElement("p");
+      text.textContent = p.text;
+      div.append(who, text);
+      return div;
+    }),
+  );
+  if (atEnd) box.scrollTop = box.scrollHeight;
 }
 
 function showCheck(el, id) {
@@ -328,12 +470,15 @@ function renderUploading() {
   $("upload-title").textContent = title;
   const L = S.local || {};
   if (entry.on_device) onDevice.add(id);
+  else if (entry.id) onDevice.delete(id);
+  $("upload-again").hidden = !entry.again || !!u;
+  $("again-cancel-btn").onclick = () => cancelAgain(id);
   if (entry.on_device && !u) {
     if (L.working && L.working[0] === id) {
       const pct = Math.min(100, Math.round(100 * L.working[1]));
       $("upload-label").textContent = L.working_live ? `Finishing the transcript ${pct}%` : `Transcribing on this computer ${pct}%`;
       $("upload-fill").style.width = `${pct}%`;
-      $("upload-detail").textContent = "The audio stays on this computer; only the text is sent to Notizli.";
+      $("upload-detail").textContent = "The sound stays on this computer. Only the text is sent to Notizli.";
     } else if (L.downloading) {
       const pct = L.dl_total ? Math.min(100, Math.round((100 * L.dl_done) / L.dl_total)) : 0;
       $("upload-label").textContent = `Downloading the speech models ${pct}%`;
@@ -349,7 +494,7 @@ function renderUploading() {
   if (entry.on_device) {
     $("upload-label").textContent = "Sending the text…";
     $("upload-fill").style.width = "100%";
-    $("upload-detail").textContent = "The audio stays on this computer until Notizli has the text.";
+    $("upload-detail").textContent = "The sound stays on this computer.";
   } else if (u && u.total) {
     const pct = Math.min(100, Math.round((100 * u.sent) / u.total));
     $("upload-label").textContent = `Uploading ${pct}%`;
@@ -364,21 +509,87 @@ function renderUploading() {
 
 function renderDone(v) {
   showCheck($("done-check"), v.id);
-  const local = onDevice.has(v.id);
-  $("done-title").textContent = v.meeting_id
-    ? local
-      ? "Transcribed on this computer and sent"
-      : "Uploaded — transcription started"
-    : "Saved on this computer";
+  const kept = (S.kept || []).find((k) => k.id === v.id);
+  const local = kept ? kept.method !== "cloud" : onDevice.has(v.id);
+  $("done-title").textContent = v.meeting_id ? `${v.title || "Your meeting"} is in Notizli` : "Saved on this computer";
   $("done-text").textContent = v.meeting_id
-    ? local
-      ? "The transcript is on the meeting page; minutes and action items follow shortly. The audio was deleted from this computer."
-      : "Minutes and action items appear on the meeting page once the transcript is ready."
-    : "Pair this recorder with your Notizli account and it uploads the recording right away.";
+    ? `${kept ? `${fmtMinutes(kept.duration_ms)}. ` : ""}${local ? "The minutes and tasks follow in a minute or two." : "The text, minutes and tasks follow in a few minutes."}`
+    : "Pair this computer with your Notizli account and it is sent right away.";
+  // Opened from "Recent recordings": its minutes are long done.
+  if (v.earlier && kept) $("done-text").textContent = `${fmtMinutes(kept.duration_ms)}, ${fmtDate(kept.started_at)}`;
   $("open-meeting-btn").hidden = !v.meeting_id;
   $("done-pair-btn").hidden = !!v.meeting_id || S.paired;
   $("open-meeting-btn").onclick = () => invoke("open_meeting", { meetingId: v.meeting_id }).catch((e) => toast(errText(e)));
+  renderAgain(kept);
   show("s-done");
+}
+
+// "Text not good enough?": while the sound is still on this computer.
+function renderAgain(kept) {
+  $("again").hidden = $("kept-foot").hidden = !kept;
+  if (!kept) return;
+  const min = Math.max(1, Math.ceil(kept.duration_ms / 60000));
+  const about = {
+    any: "Free. For meetings that switch languages.",
+    "swiss-german": "Free. Best for meetings mostly in Swiss German.",
+    cloud: kept.cloud ? `Uploads the sound and uses ${min} min of your hours.` : "No longer possible: the sound is deleted soon.",
+  };
+  // The choice stays while the screen refreshes; a new recording (or a new
+  // way it was transcribed) starts with another way than the one used.
+  const key = `${kept.id} ${kept.method}`;
+  for (const o of document.querySelectorAll("[data-method]")) {
+    const m = o.dataset.method;
+    const input = o.querySelector("input");
+    const used = m === kept.method;
+    input.disabled = used || (m === "cloud" && !kept.cloud);
+    o.classList.toggle("off", input.disabled);
+    o.querySelector("small").textContent = used ? "Used this time" : about[m];
+    if (againFor !== key) input.checked = m === (kept.method === "any" ? "swiss-german" : "any");
+  }
+  againFor = key;
+  $("again-error").hidden = !kept.last_error;
+  $("again-error").textContent = kept.last_error ? `That didn't work: ${kept.last_error} The text on Notizli is unchanged.` : "";
+  $("kept-text").textContent = `The sound stays on this computer until ${fmtUntil(kept.kept_until)}`;
+  $("again-btn").onclick = () => startAgain(kept);
+  $("delete-sound-btn").onclick = async () => {
+    const ok = await confirmDialog({
+      title: "Delete the sound now?",
+      text: "The meeting stays on Notizli. You can't transcribe it again after this.",
+      ok: "Delete",
+    });
+    if (ok) invoke("delete_sound", { id: kept.id }).then(refresh).catch((e) => toast(errText(e)));
+  };
+}
+
+async function startAgain(kept) {
+  const pick = document.querySelector('input[name="again"]:checked');
+  if (!pick || pick.disabled) return toast("Choose another way first.");
+  const btn = $("again-btn");
+  btn.disabled = true;
+  btn.textContent = "Checking…";
+  try {
+    await invoke("transcribe_again", { id: kept.id, method: pick.value });
+    mode = { uploading: kept.id };
+    await refresh();
+    settleUpload();
+  } catch (e) {
+    $("again-error").textContent = errText(e);
+    $("again-error").hidden = false;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Transcribe again";
+  }
+}
+
+// Stop transcribing again: the meeting keeps the text it has.
+async function cancelAgain(id) {
+  try {
+    await invoke("discard_unsent", { id });
+  } catch (e) {
+    return toast(errText(e));
+  }
+  if (mode && mode.uploading === id) mode = null;
+  refresh();
 }
 
 function renderError(v) {
@@ -423,6 +634,9 @@ setInterval(() => {
 setInterval(() => {
   if (S && S.recording && S.local && S.local.live) refresh();
 }, 15000);
+setInterval(() => {
+  if (S && S.recording && S.local && S.local.live && !document.hidden) fetchLiveText();
+}, 1500);
 
 // ---- pairing -------------------------------------------------------------------
 
@@ -473,6 +687,7 @@ async function submitToken() {
 
 async function startRecording() {
   mode = "starting";
+  resetLiveText();
   $("starting-text").textContent =
     S.os === "macos"
       ? "Opening the microphone and the Mac's sound. If macOS asks, click Allow for the Microphone and System Audio Recording."
@@ -482,9 +697,9 @@ async function startRecording() {
     // The meeting the tick-box offered: ticked → that one, unticked → none;
     // no offer → the app asks notizli.ch once the recording runs.
     const calendar = shownMeetingId ? ($("meeting-tick").checked ? shownMeetingId : "none") : null;
-    await invoke("start_recording", { title: $("meeting-name").value || null, calendar });
+    await invoke("start_recording", { title: ($("title-field").hidden ? "" : $("meeting-name").value) || null, calendar });
     mode = null;
-    $("rec-status").textContent = "Saved as you go. Uploads when you finish.";
+    $("rec-status").textContent = "Saved on this computer as you go";
   } catch (e) {
     mode = {
       error: {
@@ -498,6 +713,11 @@ async function startRecording() {
     };
   }
   refresh();
+}
+
+function resetLiveText() {
+  liveVersion = 0;
+  renderLiveText([]);
 }
 
 async function finishRecording() {
@@ -523,6 +743,8 @@ async function finishRecording() {
 // The recording was finished (here, by the countdown or from the menu).
 function applyFinish(r) {
   $("meeting-name").value = "";
+  renaming = false;
+  resetLiveText();
   lastCheck = { id: r.id, ok: r.heard_ok, text: r.verdict };
   if (r.saved_elsewhere) {
     mode = {
@@ -565,7 +787,7 @@ function uploadErrorView(id, kind, message) {
   if (onDevice.has(id)) {
     return { title: "Not sent yet", message, note: "The recording is kept on this computer and is tried again automatically.", retryId: id, saveId: id };
   }
-  return { title: "Upload didn't go through", message, note: "The recording is kept and will be sent again automatically.", retryId: id, saveId: id };
+  return { title: "Not sent yet", message, note: "The recording is kept and will be sent again automatically.", retryId: id, saveId: id };
 }
 
 async function discardRecording() {
@@ -597,7 +819,7 @@ listen("rec", ({ payload: e }) => {
       break;
     }
     case "hearing":
-      $("other-name").textContent = `Hearing: ${e.label}`;
+      $("other-name").textContent = e.label;
       break;
     case "microphone":
       $("mic-name").textContent = e.label;
@@ -624,9 +846,12 @@ listen("upload", ({ payload: u }) => {
   }
   if (u.phase === "done") {
     if (mode && mode.uploading === u.id) mode = { done: u };
-    else toast(`Uploaded: ${u.title}`);
+    else toast(`In Notizli: ${u.title}`);
   } else if (u.phase === "failed") {
-    if (mode && mode.uploading === u.id) mode = { error: uploadErrorView(u.id, u.kind, u.error) };
+    const refused = u.again && u.kind !== "retry" && u.kind !== "unauthorized";
+    // Transcribing again was refused: back to the meeting, with the reason.
+    if (refused && mode && mode.uploading === u.id) mode = { again: u.id };
+    else if (mode && mode.uploading === u.id) mode = { error: uploadErrorView(u.id, u.kind, u.error) };
     else if (u.kind === "unauthorized") toast("This recorder is no longer paired. Recordings are kept until you pair again.");
   }
   refreshSoon();
@@ -685,8 +910,44 @@ $("error-back-btn").onclick = () => {
 $("update-btn").onclick = () => invoke("install_update").catch((e) => toast(errText(e)));
 $("diagnostics-btn").onclick = () => invoke("open_diagnostics").catch((e) => toast(errText(e)));
 $("ask-on-calls").onchange = () => invoke("set_ask_on_calls", { on: $("ask-on-calls").checked }).catch((e) => toast(errText(e)));
-$("transcribe-on").onchange = setTranscription;
-$("language").onchange = setTranscription;
+for (const b of document.querySelectorAll("[data-lang]"))
+  b.onclick = () => setTranscription(S.transcribe_on, b.dataset.lang);
+for (const b of document.querySelectorAll("[data-place]"))
+  b.onclick = () => setTranscription(b.dataset.place, S.language);
+$("keep-sound").onchange = async () => {
+  const hours = Number($("keep-sound").value);
+  if (hours === 0 && (S.kept || []).length) {
+    const ok = await confirmDialog({
+      title: "Delete the sound right away?",
+      text: "This also deletes the sound of your recent recordings from this computer. The meetings stay on Notizli.",
+      ok: "Delete",
+    });
+    if (!ok) return renderSettings();
+  }
+  invoke("set_keep_sound", { hours }).then(refresh).catch((e) => toast(errText(e)));
+};
+$("settings-btn").onclick = $("mic-change-btn").onclick = () => {
+  before = mode;
+  mode = "settings";
+  micsLoaded = false;
+  render();
+};
+$("settings-done-btn").onclick = () => {
+  mode = before;
+  before = null;
+  render();
+};
+$("switch-btn").onclick = () => invoke("open_pair_page").catch((e) => toast(errText(e)));
+$("meeting-tick").onchange = renderTitleField;
+$("rename-btn").onclick = () => {
+  renaming = true;
+  renderTitleField();
+  $("meeting-name").focus();
+};
+$("upload-back-btn").onclick = () => {
+  mode = null;
+  refresh();
+};
 $("models-btn").onclick = () => invoke("download_models").then(refresh).catch((e) => toast(errText(e)));
 $("echo-cancellation").onchange = () => invoke("set_echo_cancellation", { on: $("echo-cancellation").checked }).catch((e) => toast(errText(e)));
 $("open-at-login").onchange = () =>
@@ -694,14 +955,14 @@ $("open-at-login").onchange = () =>
     toast(errText(e));
     refresh();
   });
-$("device").onchange = () => invoke("set_mic", { device: $("device").value || null });
+$("device").onchange = () => invoke("set_mic", { device: $("device").value || null }).then(() => ((micsLoaded = false), refresh()));
 $("unpair-btn").onclick = async () => {
   const ok = await confirmDialog({
     title: "Unpair this recorder?",
     text: `It will stop uploading to ${S.email || "your account"}. Recordings not yet uploaded stay on this computer.`,
     ok: "Unpair",
   });
-  if (ok) invoke("unpair").then(refresh).catch((e) => toast(errText(e)));
+  if (ok) invoke("unpair").then(() => ((mode = null), refresh())).catch((e) => toast(errText(e)));
 };
 $("connect-calendar-btn").onclick = () => invoke("open_calendar_settings").catch((e) => toast(errText(e)));
 window.addEventListener("focus", () => {

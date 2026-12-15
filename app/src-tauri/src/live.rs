@@ -10,7 +10,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -23,6 +23,8 @@ use crate::state::AppState;
 
 /// More than this behind (the computer can't keep up): stop and transcribe the file afterwards.
 const GIVE_UP_BEHIND_S: f64 = 20.0 * 60.0;
+/// The window shows this many of the last sentences.
+const SHOWN_LINES: usize = 300;
 /// Fed to the engine at a time.
 const PIECE: usize = SR;
 
@@ -33,6 +35,24 @@ pub struct Progress {
     pub done_ms: AtomicU64,
     /// Audio waiting to be transcribed, in ms.
     pub behind_ms: AtomicU64,
+    /// The text so far; in memory only, for the window.
+    pub text: Mutex<LiveText>,
+}
+
+/// What the window shows of the transcript while recording.
+#[derive(Default, Clone, Serialize)]
+pub struct LiveText {
+    /// Goes up with every change, so the window only fetches new text.
+    pub version: u64,
+    pub lines: Vec<LiveLine>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct LiveLine {
+    /// "you", "call", or "audio" (one microphone for everybody).
+    pub side: pipeline::Side,
+    pub start: f64,
+    pub text: String,
 }
 
 pub struct LiveJob {
@@ -59,6 +79,12 @@ impl LiveJob {
             done_s: p.done_ms.load(Ordering::Relaxed) as f64 / 1000.0,
             behind_s: p.behind_ms.load(Ordering::Relaxed) as f64 / 1000.0,
         }
+    }
+
+    /// The text so far, unless the window has this version already.
+    pub fn text_since(&self, version: u64) -> Option<LiveText> {
+        let t = self.progress.text.lock().unwrap();
+        (t.version != version).then(|| t.clone())
     }
 
     /// Stop it; the recording will be transcribed from its file.
@@ -169,7 +195,10 @@ fn run(dir: &std::path::Path, lang: Language, rx: Receiver<Vec<f32>>, channels: 
             for b in &mut buf {
                 b.drain(..n.min(b.len()));
             }
-            p.done_ms.store((live.done_s() * 1000.0) as u64, Ordering::Relaxed);
+            let done_ms = (live.done_s() * 1000.0) as u64;
+            if p.done_ms.swap(done_ms, Ordering::Relaxed) != done_ms {
+                show_text(p, &live);
+            }
             if !ended {
                 // Take in what arrived meanwhile (without waiting) before the next piece.
                 let mut got = false;
@@ -194,6 +223,15 @@ fn run(dir: &std::path::Path, lang: Language, rx: Receiver<Vec<f32>>, channels: 
     let out = live.finish(cancel).map_err(stopped)?;
     p.done_ms.store(p.recorded_ms.load(Ordering::Relaxed), Ordering::Relaxed);
     Ok(out)
+}
+
+fn show_text(p: &Progress, live: &pipeline::Live) {
+    let mut lines = live.lines();
+    let from = lines.len().saturating_sub(SHOWN_LINES);
+    let lines = lines.drain(from..).map(|l| LiveLine { side: l.side, start: l.start, text: l.text }).collect();
+    let mut t = p.text.lock().unwrap();
+    t.version += 1;
+    t.lines = lines;
 }
 
 fn push(conv: &mut Option<Converter>, chunk: &[f32]) -> Result<(), String> {
@@ -236,6 +274,9 @@ mod tests {
         let text = |o: &pipeline::Output| o.lines.iter().map(|l| format!("{} {:.2} {}", l.who, l.start, l.text)).collect::<Vec<_>>();
         let (a, b) = (text(&live), text(&after));
         let same = a.iter().zip(&b).filter(|(x, y)| x == y).count();
+        let shown = p.text.lock().unwrap().clone();
+        assert!(shown.version > 0 && !shown.lines.is_empty(), "the window saw no text during the recording");
+        println!("shown while recording: {} lines in {} updates", shown.lines.len(), shown.version);
         println!("live {} lines, after {} lines, {} identical", a.len(), b.len(), same);
         assert_eq!(p.recorded_ms.load(Ordering::Relaxed) / 1000, (audio.seconds()) as u64);
         assert!(same * 10 >= b.len() * 9, "live and after-meeting transcripts differ too much");

@@ -41,6 +41,14 @@ pub struct Settings {
     /// "any" or "swiss-german" (Swiss German is on this computer only).
     #[serde(default = "any")]
     pub language: String,
+    /// Hours the sound stays on this computer after it was transcribed, so it
+    /// can be transcribed again; 0 deletes it right away.
+    #[serde(default = "a_day")]
+    pub keep_sound_hours: u32,
+}
+
+fn a_day() -> u32 {
+    24
 }
 
 fn cloud() -> String {
@@ -57,7 +65,7 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { paired_email: None, device_label: None, upload_url: None, mic_device: None, ask_on_calls: true, open_at_login: None, echo_cancellation: true, transcribe_on: cloud(), language: any() }
+        Settings { paired_email: None, device_label: None, upload_url: None, mic_device: None, ask_on_calls: true, open_at_login: None, echo_cancellation: true, transcribe_on: cloud(), language: any(), keep_sound_hours: a_day() }
     }
 }
 

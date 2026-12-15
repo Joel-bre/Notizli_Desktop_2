@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use notizli_core::api::{self, ApiError};
 use notizli_core::pairing;
-use notizli_core::store::{now_unix, Meta, Status};
+use notizli_core::store::{now_unix, Meta, Method, Status};
 use notizli_engine::{input_devices, InputDevice, Recorder, RecorderConfig, RecorderEvent};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -39,6 +39,9 @@ pub struct StateView {
     update_ready: Option<String>,
     recording: Option<RecordingView>,
     unsent: Vec<UnsentView>,
+    /// Sent recordings whose sound is still here, newest first.
+    kept: Vec<KeptView>,
+    keep_sound_hours: u32,
     upload: Option<UploadView>,
     pair_request: Option<PairRequestView>,
     last_done: Option<DoneView>,
@@ -72,6 +75,57 @@ pub struct UnsentView {
     recovered: bool,
     /// Transcribed on this computer; only the text is sent.
     on_device: bool,
+    /// Already on notizli.ch, being transcribed again.
+    again: bool,
+}
+
+/// A recording that is on notizli.ch and can be transcribed again.
+#[derive(Serialize)]
+pub struct KeptView {
+    id: String,
+    title: String,
+    started_at: String,
+    duration_ms: u64,
+    meeting_id: String,
+    /// Unix time.
+    kept_until: u64,
+    /// How its text was made: "cloud", "any" or "swiss-german".
+    method: &'static str,
+    /// Late in the day the cloud no longer has time to transcribe it.
+    cloud: bool,
+    /// Why transcribing again didn't work.
+    last_error: Option<String>,
+}
+
+/// The cloud deletes sound 24 hours after the meeting arrived there, so it is
+/// only offered until this long before the end (notizli.ch checks it too).
+const CLOUD_MARGIN_S: u64 = 3 * 3600;
+
+fn kept_views(list: &[Meta], account: Option<&str>, now: u64) -> Vec<KeptView> {
+    list.iter()
+        .rev()
+        .filter(|m| m.status == Status::Sent && m.account.as_deref() == account)
+        .filter_map(|m| {
+            let until = m.kept_until.filter(|t| *t > now)?;
+            Some(KeptView {
+                id: m.id.clone(),
+                title: m.title.clone(),
+                started_at: m.started_at.clone(),
+                duration_ms: m.duration_ms,
+                meeting_id: m.meeting_id.clone()?,
+                kept_until: until,
+                method: if !m.on_device() {
+                    "cloud"
+                } else if m.language.as_deref() == Some("swiss-german") {
+                    "swiss-german"
+                } else {
+                    "any"
+                },
+                cloud: until > now + CLOUD_MARGIN_S,
+                last_error: m.last_error.clone(),
+            })
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -112,7 +166,10 @@ pub fn get_state(app: AppHandle, state: State<'_, AppState>) -> StateView {
     let settings = state.settings.lock().unwrap().clone();
     let recording = state.recording.lock().unwrap().as_ref().map(recording_view);
     let current_upload = state.upload.current.lock().unwrap().clone();
+    let all = state.store.list();
     StateView {
+        kept: if state.token().is_some() { kept_views(&all, settings.paired_email.as_deref(), now_unix()) } else { Vec::new() },
+        keep_sound_hours: settings.keep_sound_hours,
         version: app.package_info().version.to_string(),
         os: std::env::consts::OS,
         paired: state.token().is_some(),
@@ -128,13 +185,12 @@ pub fn get_state(app: AppHandle, state: State<'_, AppState>) -> StateView {
         local: crate::local::view(&state),
         update_ready: crate::updates::ready(&app),
         recording,
-        unsent: state
-            .store
-            .list()
+        unsent: all
             .into_iter()
-            .filter(|m| m.status != Status::Recording)
+            .filter(|m| !matches!(m.status, Status::Recording | Status::Sent))
             .map(|m| UnsentView {
                 on_device: m.on_device(),
+                again: m.again(),
                 id: m.id,
                 title: m.title,
                 started_at: m.started_at,
@@ -589,6 +645,19 @@ pub fn set_transcription(app: AppHandle, state: State<'_, AppState>, on: String,
     changed(&app);
 }
 
+/// "Keep the sound after transcribing": 24 hours, or 0 to delete it right
+/// away (also what is here now).
+#[tauri::command]
+pub fn set_keep_sound(app: AppHandle, state: State<'_, AppState>, hours: u32) {
+    let hours = if hours == 0 { 0 } else { 24 };
+    log::info!("keep the sound for {hours} hours");
+    state.update_settings(|s| s.keep_sound_hours = hours);
+    if hours == 0 {
+        crate::uploader::expire_sound(&app, true);
+    }
+    changed(&app);
+}
+
 /// "Try again" after a failed model download.
 #[tauri::command]
 pub fn download_models(app: AppHandle, state: State<'_, AppState>) {
@@ -694,6 +763,51 @@ pub fn finish_in_background(app: &AppHandle) {
     });
 }
 
+// ---- transcribing again ---------------------------------------------------------
+
+/// The text of the recording in progress, when it changed since `version`.
+#[tauri::command]
+pub fn live_text(state: State<'_, AppState>, version: u64) -> Option<crate::live::LiveText> {
+    state.local.live.lock().unwrap().as_ref().and_then(|j| j.text_since(version))
+}
+
+/// Transcribe a sent recording again: `method` is "any" or "swiss-german" (on
+/// this computer) or "cloud". The new text replaces the meeting's.
+#[tauri::command]
+pub async fn transcribe_again(app: AppHandle, id: String, method: String) -> Res<()> {
+    let state = app.state::<AppState>();
+    let how = method_of(&method).ok_or("Unknown way to transcribe.")?;
+    let meta = state.store.get(&id).filter(|m| m.status == Status::Sent).ok_or("The sound of this meeting is no longer on this computer.")?;
+    let meeting = meta.meeting_id.clone().ok_or("This recording isn't on Notizli yet.")?;
+    let token = state.token().ok_or("Pair this computer with your Notizli account first.")?;
+    let to = if method == "cloud" { "cloud" } else { "device" };
+    state.api.check_again(&token, &meeting, to).await.map_err(|e| e.to_string())?;
+    state.store.again(&id, how).map_err(|e| e.to_string())?;
+    log::info!("transcribing {id} again: {method}");
+    changed(&app);
+    state.upload.kick.notify_one();
+    Ok(())
+}
+
+fn method_of(name: &str) -> Option<Method> {
+    match name {
+        "cloud" => Some(Method { transcribe: None, language: None }),
+        "any" | "swiss-german" => Some(Method { transcribe: Some("device".into()), language: Some(name.into()) }),
+        _ => None,
+    }
+}
+
+/// "Delete now": the sound of a sent recording. The meeting on notizli.ch stays.
+#[tauri::command]
+pub fn delete_sound(app: AppHandle, state: State<'_, AppState>, id: String) -> Res<()> {
+    if state.store.get(&id).is_some_and(|m| m.status == Status::Sent) {
+        state.store.discard(&id).map_err(|e| e.to_string())?;
+        log::info!("deleted the sound of {id} on request");
+    }
+    changed(&app);
+    Ok(())
+}
+
 // ---- unsent recordings --------------------------------------------------------
 
 /// Try now instead of waiting for the next automatic retry.
@@ -747,7 +861,18 @@ pub fn discard_unsent(app: AppHandle, state: State<'_, AppState>, id: String) ->
     if state.upload.current.lock().unwrap().as_deref() == Some(id.as_str()) {
         return Err("This recording is uploading right now.".into());
     }
-    if state.local.working.lock().unwrap().as_ref().is_some_and(|(w, _)| *w == id) {
+    let working = state.local.working.lock().unwrap().as_ref().is_some_and(|(w, _)| *w == id);
+    // Transcribing again: only that is cancelled, the meeting and the sound stay.
+    if state.store.get(&id).is_some_and(|m| m.again()) {
+        state.store.undo_again(&id, None).map_err(|e| e.to_string())?;
+        if working {
+            state.local.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        log::info!("transcribing {id} again was cancelled");
+        changed(&app);
+        return Ok(());
+    }
+    if working {
         return Err("This recording is being transcribed right now.".into());
     }
     crate::local::drop_live(&state, &id);
@@ -785,6 +910,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn kept_recordings_of_this_account_only_and_the_cloud_only_in_time() {
+        let m: Meta = serde_json::from_value(serde_json::json!({
+            "id": "a", "title": "Weekly", "started_at": "2026-12-15T07:00:00Z", "channel_layout": "mono", "mime": "audio/webm",
+            "status": "sent", "transcribe": "device", "language": "swiss-german", "meeting_id": "m1", "kept_until": 100_000, "account": "a@example.com"
+        }))
+        .unwrap();
+        let list = vec![m];
+        let v = kept_views(&list, Some("a@example.com"), 50_000);
+        assert_eq!((v.len(), v[0].method, v[0].cloud), (1, "swiss-german", true));
+        assert!(!kept_views(&list, Some("a@example.com"), 95_000)[0].cloud);
+        assert!(kept_views(&list, Some("a@example.com"), 100_000).is_empty(), "its time is over");
+        assert!(kept_views(&list, Some("b@example.com"), 50_000).is_empty(), "another account");
+        assert!(method_of("cloud").is_some_and(|m| m.transcribe.is_none()) && method_of("x").is_none());
+    }
 
     #[test]
     fn a_recording_from_the_in_person_box_keeps_the_desktop_default_title() {

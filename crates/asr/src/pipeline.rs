@@ -264,6 +264,27 @@ impl<'e> Live<'e> {
         self.run.finalized_s
     }
 
+    /// The text so far, in order. In a call each line says "You" or "Call";
+    /// the voices are told apart only at the end.
+    pub fn lines(&self) -> Vec<Line> {
+        let mut out: Vec<Line> = self
+            .run
+            .finals
+            .iter()
+            .map(|f| Line {
+                side: self.sources[f.src].side,
+                start: f.start,
+                end: f.end,
+                text: tidy(&f.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")),
+                who: label(&self.sources[f.src], None),
+                speaker: None,
+            })
+            .filter(|l| !l.text.is_empty())
+            .collect();
+        out.sort_by(|a, b| a.start.total_cmp(&b.start));
+        out
+    }
+
     /// End of the audio: the last sentences, then who spoke when.
     pub fn finish(mut self, cancel: &AtomicBool) -> Result<Output, Error> {
         let (fed, t0, split) = (self.fed, self.t0, self.split);
