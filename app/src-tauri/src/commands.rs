@@ -313,6 +313,7 @@ pub fn set_mic(state: State<'_, AppState>, device: Option<String>) {
 
 #[tauri::command]
 pub fn open_pair_page(app: AppHandle) -> Res<()> {
+    crate::links::claim(&app);
     app.opener().open_url(api::pair_page_url(), None::<&str>).map_err(|e| e.to_string())
 }
 

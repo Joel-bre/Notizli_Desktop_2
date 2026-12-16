@@ -8,6 +8,7 @@
 mod commands;
 mod calendar;
 mod detect;
+mod links;
 mod live;
 mod local;
 mod logfile;
@@ -54,11 +55,9 @@ fn main() {
                 log::info!("recovered interrupted recording {} ({} ms)", r.id, r.duration_ms);
             }
 
-            // Installers register the scheme; this also covers a copied app.
-            #[cfg(windows)]
-            if let Err(e) = app.deep_link().register_all() {
-                log::warn!("registering notizli-sh://: {e}");
-            }
+            // Installers register the scheme; this also covers a copied app,
+            // and an older recorder that registered it too.
+            links::claim(app.handle());
             let handle = app.handle().clone();
             app.deep_link().on_open_url(move |event| {
                 for url in event.urls() {

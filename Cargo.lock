@@ -2903,14 +2903,17 @@ dependencies = [
 
 [[package]]
 name = "notizli"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
+ "block2",
  "hound",
  "keepawake",
  "log",
  "notizli-asr",
  "notizli-core",
  "notizli-engine",
+ "objc2-app-kit",
+ "objc2-foundation",
  "serde",
  "serde_json",
  "tauri",
@@ -2928,7 +2931,7 @@ dependencies = [
 
 [[package]]
 name = "notizli-asr"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "hound",
  "libc",
@@ -2947,7 +2950,7 @@ dependencies = [
 
 [[package]]
 name = "notizli-core"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "futures-util",
  "keyring",
@@ -2965,7 +2968,7 @@ dependencies = [
 
 [[package]]
 name = "notizli-engine"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "aec3",
  "block2",
@@ -2986,7 +2989,7 @@ dependencies = [
 
 [[package]]
 name = "notizli-rec"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "notizli-engine",
  "serde_json",
