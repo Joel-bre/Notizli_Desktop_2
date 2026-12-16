@@ -27,6 +27,7 @@ fn main() {
         // Must be first: a second launch (e.g. a notizli-sh:// link on
         // Windows) hands its link to this instance instead of opening a window.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| commands::focus(app)))
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -129,6 +130,11 @@ fn main() {
             commands::download_models,
             commands::set_keep_sound,
             commands::live_text,
+            commands::transcript_text,
+            commands::close_text,
+            commands::send_transcript,
+            commands::copy_transcript,
+            commands::set_ask_before_sending,
             commands::transcribe_again,
             commands::delete_sound,
             commands::prompt_view,

@@ -32,7 +32,8 @@ pub fn expire_sound(app: &AppHandle, all: bool) {
     let state = app.state::<AppState>();
     let mut busy: Vec<String> = state.upload.current.lock().unwrap().iter().cloned().collect();
     busy.extend(state.local.working.lock().unwrap().iter().map(|(id, _)| id.clone()));
-    let gone = state.store.expire(now_unix(), all, &busy);
+    let mut gone = state.store.expire(now_unix(), all, &busy);
+    gone.extend(state.store.expire_held_sound(now_unix(), all));
     if !gone.is_empty() {
         log::info!("deleted the sound of {}", gone.join(", "));
         changed(app);
@@ -139,6 +140,22 @@ async fn send_text(app: &AppHandle, token: &str, id: String) -> bool {
             }
         }
     };
+    *state.local.last_text.lock().unwrap() = Some((id.clone(), transcript.clone()));
+    // Nothing was said: there is no meeting to make of it.
+    let silent = !meta.again() && crate::local::chars(&transcript) == 0;
+    let (ask, hours) = {
+        let s = state.settings.lock().unwrap();
+        (s.ask_before_sending, s.keep_sound_hours)
+    };
+    if silent || (ask && !meta.send && !meta.again()) {
+        log::info!("{id}: {}", if silent { "no speech, nothing to send" } else { "the text waits for the user to send it" });
+        if let Err(e) = state.store.hold(&id, u64::from(hours) * 3600, silent.then(|| "No speech was recognised.".to_string())) {
+            log::warn!("couldn't keep the text of {id}: {e}");
+        }
+        let _ = app.emit("upload", serde_json::json!({ "id": id, "phase": "held", "title": meta.title }));
+        changed(app);
+        return true;
+    }
     if crate::local::chars(&transcript) > TEXT_MAX_CHARS {
         return settle(app, id, meta, Err(ApiError::TooLong));
     }

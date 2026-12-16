@@ -45,6 +45,10 @@ pub struct Settings {
     /// can be transcribed again; 0 deletes it right away.
     #[serde(default = "a_day")]
     pub keep_sound_hours: u32,
+    /// Show a text made on this computer and wait for "Send to Notizli",
+    /// instead of sending it by itself.
+    #[serde(default)]
+    pub ask_before_sending: bool,
 }
 
 fn a_day() -> u32 {
@@ -65,7 +69,7 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { paired_email: None, device_label: None, upload_url: None, mic_device: None, ask_on_calls: true, open_at_login: None, echo_cancellation: true, transcribe_on: cloud(), language: any(), keep_sound_hours: a_day() }
+        Settings { paired_email: None, device_label: None, upload_url: None, mic_device: None, ask_on_calls: true, open_at_login: None, echo_cancellation: true, transcribe_on: cloud(), language: any(), keep_sound_hours: a_day(), ask_before_sending: false }
     }
 }
 
@@ -132,6 +136,13 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"paired_email":"a@b.ch"}"#).unwrap();
         assert!(old.ask_on_calls);
         assert_eq!(old.open_at_login, None);
+    }
+
+    #[test]
+    fn texts_are_sent_by_themselves_unless_asked_otherwise() {
+        assert!(!Settings::default().ask_before_sending);
+        let old: Settings = serde_json::from_str(r#"{"paired_email":"a@b.ch"}"#).unwrap();
+        assert!(!old.ask_before_sending);
     }
 
     #[test]

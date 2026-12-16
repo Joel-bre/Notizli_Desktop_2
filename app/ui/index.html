@@ -47,6 +47,10 @@
       <button class="link" id="banner-pair-btn">Pair now</button>
     </div>
     <div class="unsent" data-unsent hidden></div>
+    <div class="banner" id="held-banner" hidden>
+      <span id="held-text"></span>
+      <button class="link" id="held-btn">Open</button>
+    </div>
     <h2 id="record-title">Record a meeting</h2>
     <div class="kinds" role="group" aria-labelledby="record-title">
       <button class="pill" data-kind="call" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>Online call</button>
@@ -79,7 +83,7 @@
       <div class="places">
         <button class="place" data-place="device" aria-pressed="false">
           <span class="place-head"><strong>On this computer</strong><span class="good">Free</span></span>
-          <span>The sound stays here. Only the text is sent.</span>
+          <span id="device-text">The sound stays here. Only the text is sent.</span>
           <span class="good small" id="place-tip" hidden>Recommended for Swiss German</span>
         </button>
         <button class="place" data-place="cloud" aria-pressed="false">
@@ -122,6 +126,17 @@
     <div class="set">
       <label for="open-at-login"><strong>Open Notizli when I log in</strong></label>
       <input type="checkbox" class="switch" role="switch" id="open-at-login" />
+    </div>
+
+    <p class="field">Transcripts made on this computer</p>
+    <div class="set">
+      <label for="when-ready"><strong>When a transcript is ready</strong><small>Notizli writes the minutes and tasks once it is sent</small></label>
+      <select id="when-ready"><option value="send">Send it automatically</option><option value="ask">Ask me first</option></select>
+    </div>
+    <div id="saved" hidden>
+      <p class="field">Saved transcripts</p>
+      <ul class="rows" id="saved-list"></ul>
+      <p class="muted">Only on this computer, until you send or delete them.</p>
     </div>
 
     <p class="field">Sound on this computer</p>
@@ -200,8 +215,43 @@
     <div class="track"><div class="fill signal" id="upload-fill"></div></div>
     <p class="muted" id="upload-detail">The recording is safe on this computer.</p>
     <p class="check" id="upload-check" hidden></p>
+    <div class="card transcript" id="upload-live" hidden>
+      <div class="transcript-head"><strong>Transcript</strong><small>Draft, improved when finished</small></div>
+      <div class="transcript-text" tabindex="0" aria-label="Transcript"></div>
+    </div>
     <div class="foot" id="upload-again" hidden><span>The text on Notizli stays until the new one is ready</span><button class="link" id="again-cancel-btn">Cancel</button></div>
     <button class="block" id="upload-back-btn">Record another</button>
+  </section>
+
+  <!-- ============ TRANSCRIPT READY, NOT SENT ============ -->
+  <section id="s-ready" hidden>
+    <div class="icon-row">
+      <span class="tick" id="ready-tick"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></span>
+      <div>
+        <h2 id="ready-title"></h2>
+        <p class="muted" id="ready-text"></p>
+        <p class="check" id="ready-check" hidden></p>
+      </div>
+    </div>
+    <div class="card info" id="send-info" hidden>
+      <button class="x" id="send-info-close" aria-label="Close" title="Close">×</button>
+      <strong>Get more out of it with Notizli</strong>
+      <ul>
+        <li>Misheard words corrected, speakers named where possible</li>
+        <li>Minutes, decisions and tasks written for you</li>
+        <li>All your meetings in one place, easy to search</li>
+      </ul>
+      <button class="link" id="send-info-never">Don't show this again</button>
+    </div>
+    <div class="two" id="ready-actions">
+      <button class="primary" id="ready-send-btn">Send to Notizli</button>
+      <button data-copy>Copy text</button>
+    </div>
+    <div class="card transcript" id="ready-card" hidden>
+      <div class="transcript-head"><strong>Transcript</strong><small>Final text</small></div>
+      <div class="transcript-text" tabindex="0" aria-label="Transcript"></div>
+    </div>
+    <div class="foot"><span id="ready-note">Not sent? It stays in Settings, Saved transcripts</span><button class="link" id="ready-close-btn">Close</button></div>
   </section>
 
   <!-- ============ DONE ============ -->
@@ -217,12 +267,20 @@
     <div class="two">
       <button class="primary" id="open-meeting-btn">Open meeting</button>
       <button class="primary" id="done-pair-btn" hidden>Pair with my account</button>
+      <button data-copy id="done-copy-btn" hidden>Copy text</button>
       <button id="record-another-btn">Record another</button>
     </div>
+    <div class="card transcript" id="done-card" hidden>
+      <div class="transcript-head"><strong>Transcript</strong><small>Final text</small></div>
+      <div class="transcript-text" tabindex="0" aria-label="Transcript"></div>
+    </div>
+    <button class="block" id="done-close-btn" hidden>Record another</button>
 
     <div class="card again" id="again" hidden>
       <strong>Text not good enough?</strong>
       <p class="muted">Transcribe it again another way. The new text replaces the old one in the same meeting, and the minutes are made again. Changes you made to them are lost.</p>
+      <button class="block" id="again-open-btn">Transcribe again…</button>
+      <div id="again-choice">
       <p class="warning" id="again-error" hidden></p>
       <div role="radiogroup" aria-label="How to transcribe it again">
         <label class="option" data-method="any"><input type="radio" name="again" value="any" /><span><strong>Any language, on this computer</strong><small></small></span></label>
@@ -230,6 +288,7 @@
         <label class="option" data-method="cloud"><input type="radio" name="again" value="cloud" /><span><strong>Cloud (EU)</strong><small></small></span></label>
       </div>
       <button class="block" id="again-btn">Transcribe again</button>
+      </div>
     </div>
     <div class="foot" id="kept-foot" hidden><span id="kept-text"></span><button class="link" id="delete-sound-btn">Delete now</button></div>
   </section>

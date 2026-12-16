@@ -166,6 +166,12 @@ computer only). The choice is fixed per recording when it starts.
   keeps the text as `unsent/<id>.transcript.json`, and sends it to
   `POST /api/public/recorder/transcript` (JSON, device token). The text
   shows in the window while the meeting runs (memory only).
+- The finished text stays on the screen until the user closes it (memory only);
+  the file is deleted once it is sent. With "Ask me first" (Settings, "When a
+  transcript is ready") it isn't sent: the recording gets status `held` and
+  waits in Settings, "Saved transcripts", until the user sends or deletes it.
+  Its sound goes after the same 24 hours. A recording without any speech is
+  kept there too, as there is nothing to send.
 - After the 202 the sound stays in `unsent/` for 24 hours (status `sent`; a
   setting deletes it right away), for cloud recordings too. "Transcribe again"
   sends new text, or the sound for the cloud, with the `meeting_id` it

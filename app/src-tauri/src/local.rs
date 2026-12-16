@@ -38,6 +38,40 @@ pub struct LocalState {
     pub live: Mutex<Option<crate::live::LiveJob>>,
     /// `working` is the end of a transcription made during the meeting.
     pub working_live: AtomicBool,
+    /// That transcription's progress, so the window can keep showing its draft.
+    pub finishing: Mutex<Option<Arc<crate::live::Progress>>>,
+    /// The last finished text, in memory only: the window shows it until the
+    /// user closes that screen, also after the copy on disk was sent and deleted.
+    pub last_text: Mutex<Option<(String, serde_json::Value)>>,
+}
+
+/// A sentence of a finished text, for the window.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct TextLine {
+    pub who: String,
+    pub start: f64,
+    pub text: String,
+}
+
+/// The finished text with the speakers' names as the meeting page shows them:
+/// "You" for the microphone in a call, else "Speaker 2", and no name when one
+/// voice is all there is.
+pub fn text_lines(transcript: &serde_json::Value) -> Vec<TextLine> {
+    let empty = Vec::new();
+    let u = transcript["utterances"].as_array().unwrap_or(&empty);
+    let call = u.iter().any(|l| l["source"].is_string());
+    let others: std::collections::HashSet<u64> = u.iter().filter(|l| l["source"] != "mic").filter_map(|l| l["speaker"].as_u64()).collect();
+    u.iter()
+        .map(|l| TextLine {
+            who: match l["speaker"].as_u64().unwrap_or(0) {
+                _ if l["source"] == "mic" => "You".into(),
+                _ if others.len() < 2 => if call { "Other side" } else { "" }.into(),
+                n => format!("Speaker {}", n + 1),
+            },
+            start: l["start"].as_f64().unwrap_or(0.0),
+            text: l["transcript"].as_str().unwrap_or_default().to_string(),
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -226,6 +260,7 @@ async fn from_live(app: &AppHandle, meta: &Meta) -> Option<serde_json::Value> {
     let lang = language(meta.language.as_deref());
     let progress = job.progress.clone();
     state.local.working_live.store(true, Ordering::Relaxed);
+    *state.local.finishing.lock().unwrap() = Some(progress.clone());
     *state.local.working.lock().unwrap() = Some((meta.id.clone(), 0.0));
     changed(app);
     let ticker = {
@@ -243,6 +278,7 @@ async fn from_live(app: &AppHandle, meta: &Meta) -> Option<serde_json::Value> {
     let ran = tauri::async_runtime::spawn_blocking(move || job.join()).await;
     ticker.abort();
     state.local.working_live.store(false, Ordering::Relaxed);
+    *state.local.finishing.lock().unwrap() = None;
     *state.local.working.lock().unwrap() = None;
     changed(app);
     match ran {
@@ -294,4 +330,23 @@ pub fn upload_body(app: &AppHandle, meta: &Meta, transcript: &serde_json::Value)
         body["calendar_event_id"] = serde_json::json!(c);
     }
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn who(v: serde_json::Value) -> Vec<String> {
+        text_lines(&serde_json::json!({ "utterances": v })).into_iter().map(|l| l.who).collect()
+    }
+
+    #[test]
+    fn the_finished_text_names_its_speakers() {
+        let l = |speaker: u64, source: Option<&str>| serde_json::json!({ "speaker": speaker, "source": source, "start": 1.0, "transcript": "x" });
+        assert_eq!(who(serde_json::json!([l(0, Some("mic")), l(1, Some("remote")), l(2, Some("remote"))])), ["You", "Speaker 2", "Speaker 3"]);
+        assert_eq!(who(serde_json::json!([l(0, Some("mic")), l(1, Some("remote"))])), ["You", "Other side"]);
+        assert_eq!(who(serde_json::json!([l(0, None), l(1, None)])), ["Speaker 1", "Speaker 2"]);
+        assert_eq!(who(serde_json::json!([l(0, None)])), [""]);
+        assert!(text_lines(&serde_json::json!({})).is_empty());
+    }
 }

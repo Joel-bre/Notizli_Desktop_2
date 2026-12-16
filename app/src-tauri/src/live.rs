@@ -39,6 +39,14 @@ pub struct Progress {
     pub text: Mutex<LiveText>,
 }
 
+impl Progress {
+    /// The text so far, unless the window has this version already.
+    pub fn text_since(&self, version: u64) -> Option<LiveText> {
+        let t = self.text.lock().unwrap();
+        (t.version != version).then(|| t.clone())
+    }
+}
+
 /// What the window shows of the transcript while recording.
 #[derive(Default, Clone, Serialize)]
 pub struct LiveText {
@@ -79,12 +87,6 @@ impl LiveJob {
             done_s: p.done_ms.load(Ordering::Relaxed) as f64 / 1000.0,
             behind_s: p.behind_ms.load(Ordering::Relaxed) as f64 / 1000.0,
         }
-    }
-
-    /// The text so far, unless the window has this version already.
-    pub fn text_since(&self, version: u64) -> Option<LiveText> {
-        let t = self.progress.text.lock().unwrap();
-        (t.version != version).then(|| t.clone())
     }
 
     /// Stop it; the recording will be transcribed from its file.

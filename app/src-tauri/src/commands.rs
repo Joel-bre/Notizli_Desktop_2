@@ -39,6 +39,9 @@ pub struct StateView {
     update_ready: Option<String>,
     recording: Option<RecordingView>,
     unsent: Vec<UnsentView>,
+    /// Texts made here that the user hasn't sent, newest first.
+    held: Vec<HeldView>,
+    ask_before_sending: bool,
     /// Sent recordings whose sound is still here, newest first.
     kept: Vec<KeptView>,
     keep_sound_hours: u32,
@@ -82,6 +85,18 @@ pub struct UnsentView {
     again: bool,
     /// Too large for the cloud, but can be transcribed on this computer.
     can_go_on_device: bool,
+}
+
+/// A text that stays on this computer until the user sends or deletes it.
+#[derive(Serialize)]
+pub struct HeldView {
+    id: String,
+    title: String,
+    started_at: String,
+    duration_ms: u64,
+    copied: bool,
+    /// Nothing was said: there is no text.
+    silent: bool,
 }
 
 /// A recording that is on notizli.ch and can be transcribed again.
@@ -179,6 +194,20 @@ pub fn get_state(app: AppHandle, state: State<'_, AppState>) -> StateView {
     StateView {
         kept: if state.token().is_some() { kept_views(&all, settings.paired_email.as_deref(), now_unix()) } else { Vec::new() },
         keep_sound_hours: settings.keep_sound_hours,
+        ask_before_sending: settings.ask_before_sending,
+        held: all
+            .iter()
+            .rev()
+            .filter(|m| m.status == Status::Held)
+            .map(|m| HeldView {
+                id: m.id.clone(),
+                title: m.title.clone(),
+                started_at: m.started_at.clone(),
+                duration_ms: m.duration_ms,
+                copied: m.copied,
+                silent: m.last_error.is_some(),
+            })
+            .collect(),
         version: app.package_info().version.to_string(),
         os: std::env::consts::OS,
         paired: state.token().is_some(),
@@ -196,7 +225,7 @@ pub fn get_state(app: AppHandle, state: State<'_, AppState>) -> StateView {
         recording,
         unsent: all
             .into_iter()
-            .filter(|m| !matches!(m.status, Status::Recording | Status::Sent))
+            .filter(|m| !matches!(m.status, Status::Recording | Status::Sent | Status::Held))
             .map(|m| UnsentView {
                 on_device: m.on_device(),
                 again: m.again(),
@@ -453,6 +482,7 @@ async fn start(app: AppHandle, title: Option<String>, pick: Option<(String, Opti
         }
     }
     let _ = state.store.save(&meta);
+    *state.local.last_text.lock().unwrap() = None;
     // A transcription running now would take processor time from the recording.
     state.local.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
     let labels = Arc::new(Mutex::new(Labels::default()));
@@ -671,6 +701,15 @@ pub fn set_keep_sound(app: AppHandle, state: State<'_, AppState>, hours: u32) {
     changed(&app);
 }
 
+/// "When a transcript is ready": ask first, or send it by itself. Texts that
+/// already wait keep waiting for a click.
+#[tauri::command]
+pub fn set_ask_before_sending(app: AppHandle, state: State<'_, AppState>, on: bool) {
+    log::info!("ask before sending a text: {on}");
+    state.update_settings(|s| s.ask_before_sending = on);
+    changed(&app);
+}
+
 /// "Try again" after a failed model download.
 #[tauri::command]
 pub fn download_models(app: AppHandle, state: State<'_, AppState>) {
@@ -787,10 +826,56 @@ pub fn finish_in_background(app: &AppHandle) {
 
 // ---- transcribing again ---------------------------------------------------------
 
-/// The text of the recording in progress, when it changed since `version`.
+/// The text of the recording in progress (or being finished), when it changed
+/// since `version`.
 #[tauri::command]
 pub fn live_text(state: State<'_, AppState>, version: u64) -> Option<crate::live::LiveText> {
-    state.local.live.lock().unwrap().as_ref().and_then(|j| j.text_since(version))
+    let progress = state.local.live.lock().unwrap().as_ref().map(|j| j.progress.clone());
+    let progress = progress.or_else(|| state.local.finishing.lock().unwrap().clone())?;
+    progress.text_since(version)
+}
+
+// ---- finished texts -------------------------------------------------------------
+
+/// A finished text: the copy on disk while it isn't sent, else the last one in memory.
+#[tauri::command]
+pub fn transcript_text(state: State<'_, AppState>, id: String) -> Option<Vec<crate::local::TextLine>> {
+    let meta = state.store.get(&id); // also: only ids of recordings here reach the disk
+    let on_disk = meta.and_then(|m| std::fs::read(state.store.transcript_path(&m.id)).ok()).and_then(|d| serde_json::from_slice(&d).ok());
+    let text = on_disk.or_else(|| state.local.last_text.lock().unwrap().as_ref().filter(|(i, _)| *i == id).map(|(_, t)| t.clone()))?;
+    Some(crate::local::text_lines(&text))
+}
+
+/// The user closed the finished text: forget the copy in memory.
+#[tauri::command]
+pub fn close_text(state: State<'_, AppState>) {
+    *state.local.last_text.lock().unwrap() = None;
+}
+
+/// "Send to Notizli" for a text that waits here.
+#[tauri::command]
+pub fn send_transcript(app: AppHandle, state: State<'_, AppState>, id: String) -> Res<()> {
+    if state.token().is_none() {
+        return Err("Pair this computer with your Notizli account first.".into());
+    }
+    state.store.release(&id).map_err(|e| e.to_string())?;
+    log::info!("sending the text of {id} on request");
+    changed(&app);
+    state.upload.kick.notify_one();
+    Ok(())
+}
+
+/// "Copy text", through the system rather than the web view's clipboard.
+#[tauri::command]
+pub fn copy_transcript(app: AppHandle, state: State<'_, AppState>, id: String, text: String) -> Res<()> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    app.clipboard().write_text(text).map_err(|e| format!("The text couldn't be copied: {e}"))?;
+    if let Some(mut m) = state.store.get(&id).filter(|m| m.status == Status::Held && !m.copied) {
+        m.copied = true;
+        let _ = state.store.save(&m);
+        changed(&app);
+    }
+    Ok(())
 }
 
 /// Transcribe a sent recording again: `method` is "any" or "swiss-german" (on

@@ -6,6 +6,9 @@
 //! stays for 24 hours (status Sent), so the meeting can be transcribed again
 //! another way; `expire` then deletes it. With "Delete right away" in
 //! Settings it is deleted at once.
+//!
+//! With "Ask me first" a text made on this computer (`<id>.transcript.json`)
+//! waits here (status Held) until the user sends or deletes it.
 
 use std::fs;
 use std::io;
@@ -37,6 +40,9 @@ pub enum Status {
     TooLarge,
     /// The server has it; only the sound is kept, until `kept_until`.
     Sent,
+    /// The text is made and stays on this computer until the user sends or
+    /// deletes it; the sound goes at `kept_until`.
+    Held,
 }
 
 /// How a recording is (or was) transcribed.
@@ -97,6 +103,12 @@ pub struct Meta {
     /// While transcribing again: how the text on notizli.ch was made.
     #[serde(default)]
     pub before: Option<Method>,
+    /// The user clicked "Send to Notizli": don't hold the text again.
+    #[serde(default)]
+    pub send: bool,
+    /// The user copied the text while it was held.
+    #[serde(default)]
+    pub copied: bool,
 }
 
 impl Meta {
@@ -208,6 +220,8 @@ impl Store {
             kept_until: None,
             account: None,
             before: None,
+            send: false,
+            copied: false,
         };
         self.save(&meta)?;
         Ok(meta)
@@ -253,7 +267,7 @@ impl Store {
             let _ = fs::rename(&health, self.logs.join(format!("{id}.health.json")));
             self.prune_logs();
         }
-        if let Some(mut meta) = self.get(id).filter(|_| keep_secs > 0) {
+        if let Some(mut meta) = self.get(id).filter(|_| keep_secs > 0 && self.audio_path(id).exists()) {
             let until = meta.kept_until.unwrap_or_else(|| now_unix() + keep_secs);
             if until > now_unix() {
                 meta.status = Status::Sent;
@@ -269,9 +283,45 @@ impl Store {
                 return Ok(());
             }
         }
-        let _ = fs::remove_file(self.transcript_path(id));
-        fs::remove_file(self.audio_path(id))?;
-        fs::remove_file(self.meta_path(id))
+        self.discard(id)
+    }
+
+    /// The text is made, but not sent: keep it here for the user (`why`:
+    /// there is nothing to send). The sound stays `keep_secs` more.
+    pub fn hold(&self, id: &str, keep_secs: u64, why: Option<String>) -> io::Result<()> {
+        let mut meta = self.get(id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "that recording no longer exists"))?;
+        meta.status = Status::Held;
+        meta.kept_until = Some(now_unix() + keep_secs);
+        meta.attempts = 0;
+        meta.retry_after = 0;
+        meta.last_error = why;
+        self.save(&meta)?;
+        if keep_secs == 0 {
+            let _ = fs::remove_file(self.audio_path(id));
+        }
+        Ok(())
+    }
+
+    /// "Send to Notizli": queue a held text.
+    pub fn release(&self, id: &str) -> io::Result<()> {
+        let mut meta = self
+            .get(id)
+            .filter(|m| m.status == Status::Held && self.transcript_path(id).exists())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "this transcript is no longer on this computer"))?;
+        meta.status = Status::Ready;
+        meta.send = true;
+        self.save(&meta)
+    }
+
+    /// Delete the sound of held texts whose time is over (`all`: of every
+    /// one); the texts stay. Returns their ids.
+    pub fn expire_held_sound(&self, now: u64, all: bool) -> Vec<String> {
+        self.list()
+            .into_iter()
+            .filter(|m| m.status == Status::Held && (all || m.kept_until.is_none_or(|t| t <= now)))
+            .filter(|m| fs::remove_file(self.audio_path(&m.id)).is_ok())
+            .map(|m| m.id)
+            .collect()
     }
 
     /// Queue a sent recording to be transcribed again as `method`.
@@ -410,6 +460,30 @@ mod tests {
         assert!(!s.transcript_path(&a.id).exists());
         s.discard(&b.id).unwrap();
         assert!(s.list().is_empty());
+    }
+
+    #[test]
+    fn a_held_text_stays_until_it_is_sent_and_only_its_sound_expires() {
+        let (s, _) = store("held");
+        let mut m = s.create("Weekly", OffsetDateTime::now_utc()).unwrap();
+        m.status = Status::Ready;
+        m.transcribe = Some("device".into());
+        s.save(&m).unwrap();
+        fs::write(s.audio_path(&m.id), b"x").unwrap();
+        fs::write(s.transcript_path(&m.id), b"{}").unwrap();
+        s.hold(&m.id, 100, None).unwrap();
+        let until = s.get(&m.id).unwrap().kept_until.unwrap();
+        assert!(s.expire(until + 1, true, &[]).is_empty(), "never deleted like a sent one");
+        assert!(s.expire_held_sound(until - 1, false).is_empty());
+        assert_eq!(s.expire_held_sound(until, false), vec![m.id.clone()]);
+        assert!(s.transcript_path(&m.id).exists() && !s.audio_path(&m.id).exists());
+        s.release(&m.id).unwrap();
+        let r = s.get(&m.id).unwrap();
+        assert_eq!((r.status, r.send), (Status::Ready, true));
+        assert!(s.release(&m.id).is_err(), "already queued");
+        s.accepted(&m.id, "m1", None, 86_400).unwrap();
+        assert!(s.list().is_empty(), "sent, and no sound left to keep");
+        assert!(!s.transcript_path(&m.id).exists());
     }
 
     #[test]
