@@ -120,6 +120,10 @@ button.link:hover { color: var(--ink); }
 .pill { padding: 8px 15px; font-weight: 400; }
 .pill[aria-pressed="true"], .place[aria-pressed="true"], .option:has(input:checked) { border-color: var(--signal); background: var(--signal-soft); }
 
+.kinds { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+.kinds .pill { font-weight: 500; padding: 10px 14px; }
+.kinds svg { width: 17px; height: 17px; color: var(--ink-muted); }
+.kinds [aria-pressed="true"] svg { color: var(--signal); }
 .places { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .place { flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 3px; text-align: left; padding: 11px 13px; font-size: 13px; font-weight: 400; line-height: 1.4; color: var(--ink-muted); border-radius: 10px; }
 .place[aria-pressed="true"] { box-shadow: 0 0 0 1px var(--signal); }
@@ -173,6 +177,7 @@ button.link:hover { color: var(--ink); }
 .rec-title { margin-top: 2px; font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
 
 .meters { margin: 14px 0; display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+.meters.room { grid-template-columns: 1fr; }
 .meter-label { font-size: 13px; color: var(--ink-muted); }
 .hint { margin-top: 4px; font-size: 12px; color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .track { margin-top: 5px; height: 6px; width: 100%; border-radius: 3px; background: var(--border); overflow: hidden; }

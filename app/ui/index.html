@@ -47,7 +47,12 @@
       <button class="link" id="banner-pair-btn">Pair now</button>
     </div>
     <div class="unsent" data-unsent hidden></div>
-    <h2>Record a meeting</h2>
+    <h2 id="record-title">Record a meeting</h2>
+    <div class="kinds" role="group" aria-labelledby="record-title">
+      <button class="pill" data-kind="call" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>Online call</button>
+      <button class="pill" data-kind="room" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.8a3.5 3.5 0 0 1 0 6.4M18 14.2a6.5 6.5 0 0 1 3.5 5.8"/></svg>In person</button>
+    </div>
+    <p class="muted" id="kind-text"></p>
 
     <div class="card meeting" id="meeting-choice" hidden>
       <input type="checkbox" id="meeting-tick" checked />
@@ -157,13 +162,13 @@
     <p class="rec-title" id="rec-title"></p>
     <p class="muted" id="rec-meeting" hidden><span id="rec-meeting-text"></span> <button class="link" id="not-meeting-btn">Not this meeting</button></p>
 
-    <div class="meters">
+    <div class="meters" id="meters">
       <div>
-        <div class="meter-label">You</div>
+        <div class="meter-label" id="mic-label">You</div>
         <div class="track"><div class="fill" id="mic-fill"></div></div>
         <div class="hint" id="mic-name"></div>
       </div>
-      <div>
+      <div id="other-meter">
         <div class="meter-label">Other side</div>
         <div class="track"><div class="fill" id="other-fill"></div></div>
         <div class="hint" id="other-name"></div>
@@ -173,6 +178,8 @@
       The other side hasn't been heard for 2 minutes while you talk. Check that the call's
       sound plays on this computer (and not on a phone or another device).
     </p>
+
+    <p class="warning" id="call-warning" hidden></p>
 
     <div class="card transcript" id="rec-live" hidden>
       <div class="transcript-head"><strong>Transcript</strong><small id="rec-live-note"></small></div>

@@ -39,6 +39,8 @@ pub struct Active {
     pub meta: Meta,
     pub started: Instant,
     pub labels: Arc<Mutex<Labels>>,
+    /// Everyone in one room: the microphone only.
+    pub in_person: bool,
     pub _awake: Awake,
 }
 
@@ -47,6 +49,8 @@ pub struct Labels {
     pub hearing: String,
     pub microphone: String,
     pub warning: bool,
+    /// In person: the call app or browser using the microphone meanwhile.
+    pub call_app: String,
 }
 
 pub struct PendingPair {

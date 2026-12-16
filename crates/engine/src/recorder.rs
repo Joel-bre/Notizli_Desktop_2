@@ -64,7 +64,7 @@ pub struct RecorderConfig {
     /// Microphone device id from [`crate::input_devices`]; `None` follows the
     /// system default, also when it changes mid-recording.
     pub mic_device: Option<String>,
-    /// Record the call's sound as channel 1.
+    /// Record the call's sound as channel 1. Off: an in-person meeting.
     pub capture_other_side: bool,
     /// Remove the call's sound from the microphone, with the call channel as
     /// the reference (see `echo.rs`). Only applies when the call is recorded.
@@ -144,7 +144,7 @@ impl Recorder {
         let tap = cfg.tap.clone();
         let writer = thread::Builder::new().name("notizli-writer".into()).spawn(move || write_all(file, rx, writer_events, tap))?;
         let stop = Arc::new(AtomicBool::new(false));
-        let analyzer = Analyzer::new(events, mic.clone(), other.clone());
+        let analyzer = Analyzer::new(events, mic.clone(), other.clone(), !cfg.capture_other_side);
         let mixer_stop = stop.clone();
         let echo = cfg.echo_cancellation;
         let mixer = thread::Builder::new()
@@ -300,6 +300,28 @@ mod tests {
         assert_eq!(crate::webm::read_packets(&done.path).unwrap().0, 1);
         assert!(seen.lock().unwrap().iter().any(|e| matches!(e, RecorderEvent::Notice { .. })));
         assert!(!done.health.echo.on, "no call channel, nothing to cancel");
+    }
+
+    #[test]
+    fn an_in_person_meeting_records_the_microphone_only_and_says_the_room_was_recorded() {
+        let path = crate::webm::tests::temp_path("room.webm");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        let events: Events = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let (tx, rx) = mpsc::channel();
+        let cfg = RecorderConfig { path: path.clone(), mic_device: None, capture_other_side: false, echo_cancellation: true, writing_app: "test".into(), tap: Some(tx) };
+        let tone = || fake::Tone { rate: 48_000, hz: 300.0, silent_until_ms: 0 };
+        // The computer's own sound could be recorded, and must not be.
+        let rec = Recorder::start_with(cfg, events, fake::starters(tone(), Some(tone()))).unwrap();
+        assert_eq!(rec.layout(), ChannelLayout::Mono);
+        thread::sleep(Duration::from_millis(2_500));
+        let done = rec.stop().unwrap();
+        assert_eq!(crate::webm::read_packets(&done.path).unwrap().0, 1);
+        assert!(done.health.other.is_none());
+        assert!(done.health.ok, "{}", done.health.verdict);
+        assert_eq!(done.health.verdict, "The room was recorded.");
+        assert!(!seen.lock().unwrap().iter().any(|e| matches!(e, RecorderEvent::Notice { .. })));
+        assert!(rx.iter().map(|c| c.len()).sum::<usize>() > 48_000, "the live text gets the one channel");
     }
 
     #[test]

@@ -83,6 +83,7 @@ pub struct Analyzer {
     timeline: Vec<HealthPoint>,
     notes: Vec<String>,
     echo: crate::EchoSummary,
+    room: bool,
 }
 
 fn db(sq_mean: f64) -> f32 {
@@ -90,8 +91,10 @@ fn db(sq_mean: f64) -> f32 {
 }
 
 impl Analyzer {
-    pub fn new(events: Events, mic: Arc<Source>, other: Option<Arc<Source>>) -> Self {
+    /// `room`: an in-person meeting, where the microphone alone is what was asked for.
+    pub fn new(events: Events, mic: Arc<Source>, other: Option<Arc<Source>>, room: bool) -> Self {
         Analyzer {
+            room,
             events,
             mic,
             other,
@@ -245,6 +248,8 @@ impl Analyzer {
         let mic_silent = mic.active_s == 0 && duration_s >= 30;
         let other_silent = other.as_ref().is_none_or(|o| o.active_s == 0);
         let (ok, verdict) = match &other {
+            _ if self.room && mic.active_s == 0 => (false, "Nothing was heard. Check the microphone (and its permission).".to_string()),
+            _ if self.room => (true, "The room was recorded.".to_string()),
             _ if mic.active_s == 0 && other_silent => {
                 (false, "Nothing was heard on either side. Check the microphone and that the call played on this computer.".to_string())
             }
@@ -293,7 +298,7 @@ mod tests {
                 s2.lock().unwrap().push(e);
             }
         });
-        let mut a = Analyzer::new(events, Arc::new(Source::default()), Some(Arc::new(Source::default())));
+        let mut a = Analyzer::new(events, Arc::new(Source::default()), Some(Arc::new(Source::default())), false);
         let loud = vec![0.2f32; 480];
         let quiet = vec![0.0f32; 480];
         for s in 0..seconds {

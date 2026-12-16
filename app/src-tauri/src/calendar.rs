@@ -175,6 +175,18 @@ fn view_of(u: &Upcoming, at: OffsetDateTime, offset: UtcOffset) -> Option<Calend
     Some(CalendarView { now, next, connect: !u.connected })
 }
 
+/// Record "In person" unless the user says otherwise: the meeting on now has
+/// no video link, and no call app or browser is using a microphone (a call
+/// whose link isn't in the calendar must keep its other side).
+pub fn suggests_in_person(app: &AppHandle) -> bool {
+    let on_now = app.state::<AppState>().calendar.cached().is_some_and(|u| in_person_now(&u, OffsetDateTime::now_utc()));
+    on_now && notizli_engine::mic_users().is_empty()
+}
+
+fn in_person_now(u: &Upcoming, at: OffsetDateTime) -> bool {
+    u.available && u.now_meeting_at(at).is_some_and(Meeting::in_person)
+}
+
 /// The menu bar's greyed-out first line: "Now: …" or "Next: …".
 pub fn menu_line(v: &CalendarView) -> Option<String> {
     match (&v.now, &v.next) {
@@ -262,6 +274,18 @@ mod tests {
         assert_eq!(v.next.as_deref(), Some("C · 13:00 · Zoom"));
         // Later, the next meeting has started: nothing to show any more.
         assert_eq!(view_of(&list(None), at("2026-10-14T13:01:00Z"), UtcOffset::UTC).unwrap().next, None);
+    }
+
+    #[test]
+    fn a_meeting_on_now_without_a_video_link_is_in_person() {
+        let t = at("2026-10-14T12:05:00Z");
+        let mut u = list(Some("g:A"));
+        assert!(!in_person_now(&u, t), "a Teams meeting");
+        u.meetings[0].join_type = None;
+        assert!(in_person_now(&u, t));
+        assert!(!in_person_now(&Upcoming { available: false, ..u.clone() }, t));
+        u.now = None;
+        assert!(!in_person_now(&u, t), "nothing on now");
     }
 
     #[test]

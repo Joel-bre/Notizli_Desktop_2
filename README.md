@@ -67,6 +67,17 @@ To try it: [TESTING.md](TESTING.md).
   sides every 10 s, what was being recorded, device switches, gaps, and a plain
   verdict. It contains no audio and no words.
 
+## Online call or in person
+
+The window asks which one it is. "In person" records the microphone only (one
+channel, never the computer's own sound); the speakers are told apart by voice,
+like the other side of a call. It is selected by itself when the calendar
+meeting on now has no video link and no call app or browser is using a
+microphone; Record in the box for such a meeting does the same. During an
+in-person recording "The call ended" never appears, and if a call app or
+browser holds the microphone for 10 s the window warns that the other side
+isn't recorded.
+
 ## Call detection
 
 Notizli starts at login and lives in the menu bar / notification area

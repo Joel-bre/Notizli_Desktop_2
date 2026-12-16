@@ -48,6 +48,8 @@ pub struct StateView {
     folder: String,
     /// The calendar lines for the idle window; None: nothing to show.
     calendar: Option<crate::calendar::CalendarView>,
+    /// "In person" is selected until the user picks.
+    suggest_in_person: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -56,6 +58,7 @@ pub struct RecordingView {
     title: String,
     elapsed_ms: u64,
     layout: &'static str,
+    in_person: bool,
     labels: Labels,
     /// "Weekly sync · 14:00 · Teams": the calendar meeting this recording is for.
     meeting: Option<String>,
@@ -160,6 +163,7 @@ fn recording_view(a: &Active) -> RecordingView {
         title: a.meta.title.clone(),
         elapsed_ms: a.started.elapsed().as_millis() as u64,
         layout: a.recorder.layout().as_str(),
+        in_person: a.in_person,
         labels: a.labels.lock().unwrap().clone(),
         meeting: a.meta.calendar_line.clone().filter(|_| a.meta.calendar_ref.as_deref() != Some("none")),
         not_linked: a.meta.calendar_ref.as_deref() == Some("none"),
@@ -224,6 +228,7 @@ pub fn get_state(app: AppHandle, state: State<'_, AppState>) -> StateView {
         }),
         folder: state.store.folder().display().to_string(),
         calendar: crate::calendar::view(&app),
+        suggest_in_person: crate::calendar::suggests_in_person(&app),
     }
 }
 
@@ -418,18 +423,20 @@ fn record_title(from_calendar: bool, app: Option<String>) -> String {
 
 /// The window or the menu bar: `calendar` is the meeting the user picked
 /// ("g:…"/"m:…", or "none"); its line comes from the list the window showed.
+/// `in_person`: record the microphone only; None: as the calendar suggests.
 #[tauri::command]
-pub async fn start_recording(app: AppHandle, title: Option<String>, calendar: Option<String>) -> Res<RecordingView> {
+pub async fn start_recording(app: AppHandle, title: Option<String>, calendar: Option<String>, in_person: Option<bool>) -> Res<RecordingView> {
     let pick = calendar.map(|id| {
         let line = app.state::<AppState>().calendar.cached().and_then(|u| u.meeting(&id).map(crate::calendar::line));
         (id, line)
     });
-    start(app, title, pick).await
+    let in_person = in_person.unwrap_or_else(|| crate::calendar::suggests_in_person(&app));
+    start(app, title, pick, in_person).await
 }
 
 /// `pick`: the meeting the recording is for and its line, or None to ask
 /// notizli.ch once the recording runs.
-async fn start(app: AppHandle, title: Option<String>, pick: Option<(String, Option<String>)>) -> Res<RecordingView> {
+async fn start(app: AppHandle, title: Option<String>, pick: Option<(String, Option<String>)>, in_person: bool) -> Res<RecordingView> {
     let state = app.state::<AppState>();
     if state.is_recording() {
         return Err("Already recording.".into());
@@ -463,7 +470,7 @@ async fn start(app: AppHandle, title: Option<String>, pick: Option<(String, Opti
     let cfg = RecorderConfig {
         path: state.store.audio_path(&meta.id),
         mic_device,
-        capture_other_side: true,
+        capture_other_side: !in_person,
         echo_cancellation,
         writing_app: format!("Notizli {}", app.package_info().version),
         tap: None,
@@ -494,7 +501,7 @@ async fn start(app: AppHandle, title: Option<String>, pick: Option<(String, Opti
             return Err(e.to_string());
         }
     };
-    log::info!("recording {} started ({})", meta.id, recorder.layout().as_str());
+    log::info!("recording {} started ({}{})", meta.id, recorder.layout().as_str(), if in_person { ", in person" } else { "" });
     if let Some(rx) = live_rx {
         let channels = if recorder.layout() == notizli_engine::ChannelLayout::MicRemote { 2 } else { 1 };
         crate::live::spawn(&state, &meta, rx, channels);
@@ -508,7 +515,7 @@ async fn start(app: AppHandle, title: Option<String>, pick: Option<(String, Opti
         meta.calendar_line = line;
     }
     let _ = state.store.save(&meta);
-    let active = Active { recorder, meta, started: Instant::now(), labels, _awake: Awake::start() };
+    let active = Active { recorder, meta, started: Instant::now(), labels, in_person, _awake: Awake::start() };
     let view = recording_view(&active);
     *state.recording.lock().unwrap() = Some(active);
     prompt::hide_in_person(&app);
@@ -713,7 +720,9 @@ pub async fn prompt_record(app: AppHandle) -> Res<()> {
     } else {
         log::info!("record ({})", app_name.as_deref().unwrap_or("Call"));
     }
-    match start(app.clone(), Some(record_title(from_calendar, app_name)), meeting).await {
+    // The calendar box is about a meeting in a room, unless a call is running.
+    let in_person = from_calendar && notizli_engine::mic_users().is_empty();
+    match start(app.clone(), Some(record_title(from_calendar, app_name)), meeting, in_person).await {
         Ok(_) => {
             reveal(&app);
             Ok(())

@@ -16,6 +16,8 @@ let mode = null;
 let timerBase = { ms: 0, at: 0 };
 let micsLoaded = false;
 let shownMeetingId = null; // the meeting the tick-box offers
+let inPerson = false; // "In person" is selected
+let kindPicked = false; // the user chose it; until then the app suggests
 let renaming = false; // "Rename": the title field shows under a calendar meeting
 let micName = ""; // the microphone in use, for the line under "Start recording"
 let liveVersion = 0; // the transcript text the window has (see live.rs)
@@ -260,8 +262,6 @@ function linkButton(label, onClick) {
 function renderIdle() {
   $("unpaired-banner").hidden = S.paired;
   $("platform-hint").hidden = S.os !== "macos" || S.paired;
-  $("platform-hint").textContent =
-    "The first time you record, macOS asks to allow the Microphone and System Audio Recording. Both are needed to record the two sides.";
   renderTranscription();
   if (!micsLoaded) loadMics();
   $("mic-line").textContent = micName || "default";
@@ -272,7 +272,9 @@ function renderIdle() {
     shownMeetingId = nowId;
     renaming = false;
     $("meeting-tick").checked = true;
+    if (nowId) kindPicked = false;
   }
+  renderKind();
   $("meeting-choice").hidden = !nowId;
   $("meeting-line").textContent = nowId ? cal.now.line : "";
   renderTitleField();
@@ -280,6 +282,17 @@ function renderIdle() {
   $("next-meeting").textContent = cal && cal.next ? `Next meeting: ${cal.next}` : "";
   $("connect-calendar").hidden = !(cal && cal.connect);
   renderRecent();
+}
+
+function renderKind() {
+  if (!kindPicked) inPerson = !!S.suggest_in_person;
+  for (const b of document.querySelectorAll("[data-kind]")) b.setAttribute("aria-pressed", String((b.dataset.kind === "room") === inPerson));
+  $("kind-text").textContent = inPerson
+    ? "Microphone only. Put the computer where it hears everyone."
+    : "Records your microphone and the sound of the call.";
+  $("platform-hint").textContent = inPerson
+    ? "The first time you record, macOS asks to allow the Microphone."
+    : "The first time you record, macOS asks to allow the Microphone and System Audio Recording. Both are needed to record the two sides.";
 }
 
 // With a calendar meeting ticked, its name is used unless "Rename" was pressed.
@@ -394,10 +407,15 @@ function renderRecording() {
   timerBase = { ms: r.elapsed_ms, at: performance.now() };
   const both = r.layout === "mic_remote";
   $("rec-title").textContent = r.title;
-  $("rec-label").textContent = both ? "Recording both sides" : "Recording, microphone only";
+  $("rec-label").textContent = both ? "Recording both sides" : r.in_person ? "Recording in person" : "Recording, microphone only";
+  $("meters").classList.toggle("room", r.in_person);
+  $("other-meter").hidden = r.in_person;
+  $("mic-label").textContent = r.in_person ? "Room" : "You";
   $("mic-name").textContent = r.labels.microphone || "";
   $("other-name").textContent = both ? r.labels.hearing || "" : "Not recorded";
   $("silent-warning").hidden = !r.labels.warning;
+  $("call-warning").hidden = !r.labels.call_app;
+  $("call-warning").textContent = `${r.labels.call_app} is using the microphone. If you're in a call, the other side isn't recorded. Finish, then start again with "Online call".`;
   $("rec-meeting").hidden = !r.meeting && !r.not_linked;
   $("rec-meeting-text").textContent = r.meeting ? `For: ${r.meeting}.` : "Not linked to a calendar meeting.";
   $("not-meeting-btn").hidden = !r.meeting;
@@ -720,15 +738,25 @@ async function startRecording() {
   resetLiveText();
   $("starting-text").textContent =
     S.os === "macos"
-      ? "Opening the microphone and the Mac's sound. If macOS asks, click Allow for the Microphone and System Audio Recording."
-      : "Opening the microphone and the speaker your call plays on…";
+      ? inPerson
+        ? "Opening the microphone. If macOS asks, click Allow."
+        : "Opening the microphone and the Mac's sound. If macOS asks, click Allow for the Microphone and System Audio Recording."
+      : inPerson
+        ? "Opening the microphone…"
+        : "Opening the microphone and the speaker your call plays on…";
   render();
   try {
     // The meeting the tick-box offered: ticked → that one, unticked → none;
     // no offer → the app asks notizli.ch once the recording runs.
     const calendar = shownMeetingId ? ($("meeting-tick").checked ? shownMeetingId : "none") : null;
-    await invoke("start_recording", { title: ($("title-field").hidden ? "" : $("meeting-name").value) || null, calendar });
+    await invoke("start_recording", {
+      title: ($("title-field").hidden ? "" : $("meeting-name").value) || null,
+      calendar,
+      // A suggestion is checked again by the app: a call may have started since.
+      inPerson: inPerson && !kindPicked ? null : inPerson,
+    });
     mode = null;
+    kindPicked = false;
     $("rec-status").textContent = "Saved on this computer as you go";
   } catch (e) {
     mode = {
@@ -948,6 +976,12 @@ $("diagnostics-btn").onclick = () => invoke("open_diagnostics").catch((e) => toa
 $("ask-on-calls").onchange = () => invoke("set_ask_on_calls", { on: $("ask-on-calls").checked }).catch((e) => toast(errText(e)));
 for (const b of document.querySelectorAll("[data-lang]"))
   b.onclick = () => setTranscription(S.transcribe_on, b.dataset.lang);
+for (const b of document.querySelectorAll("[data-kind]"))
+  b.onclick = () => {
+    inPerson = b.dataset.kind === "room";
+    kindPicked = true;
+    renderKind();
+  };
 for (const b of document.querySelectorAll("[data-place]"))
   b.onclick = () => setTranscription(b.dataset.place, S.language);
 $("keep-sound").onchange = async () => {
