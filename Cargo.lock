@@ -2903,7 +2903,7 @@ dependencies = [
 
 [[package]]
 name = "notizli"
-version = "0.6.6"
+version = "0.6.7"
 dependencies = [
  "block2",
  "hound",
@@ -2931,7 +2931,7 @@ dependencies = [
 
 [[package]]
 name = "notizli-asr"
-version = "0.6.6"
+version = "0.6.7"
 dependencies = [
  "hound",
  "libc",
@@ -2950,7 +2950,7 @@ dependencies = [
 
 [[package]]
 name = "notizli-core"
-version = "0.6.6"
+version = "0.6.7"
 dependencies = [
  "futures-util",
  "keyring",
@@ -2968,7 +2968,7 @@ dependencies = [
 
 [[package]]
 name = "notizli-engine"
-version = "0.6.6"
+version = "0.6.7"
 dependencies = [
  "aec3",
  "block2",
@@ -2989,7 +2989,7 @@ dependencies = [
 
 [[package]]
 name = "notizli-rec"
-version = "0.6.6"
+version = "0.6.7"
 dependencies = [
  "notizli-engine",
  "serde_json",
