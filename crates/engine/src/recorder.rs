@@ -64,13 +64,16 @@ pub struct RecorderConfig {
     /// Microphone device id from [`crate::input_devices`]; `None` follows the
     /// system default, also when it changes mid-recording.
     pub mic_device: Option<String>,
-    /// Record the call's sound as channel 1.
+    /// Record the call's sound as channel 1. Off: an in-person meeting.
     pub capture_other_side: bool,
     /// Remove the call's sound from the microphone, with the call channel as
     /// the reference (see `echo.rs`). Only applies when the call is recorded.
     pub echo_cancellation: bool,
     /// Stored in the file, e.g. "Notizli 0.1.0".
     pub writing_app: String,
+    /// Also gets every piece written to the file (48 kHz, interleaved like the
+    /// file), for transcription during the meeting. Dropped when the recording stops.
+    pub tap: Option<mpsc::Sender<Vec<f32>>>,
 }
 
 /// A finished recording.
@@ -138,9 +141,10 @@ impl Recorder {
 
         let (tx, rx) = mpsc::channel();
         let writer_events = events.clone();
-        let writer = thread::Builder::new().name("notizli-writer".into()).spawn(move || write_all(file, rx, writer_events))?;
+        let tap = cfg.tap.clone();
+        let writer = thread::Builder::new().name("notizli-writer".into()).spawn(move || write_all(file, rx, writer_events, tap))?;
         let stop = Arc::new(AtomicBool::new(false));
-        let analyzer = Analyzer::new(events, mic.clone(), other.clone());
+        let analyzer = Analyzer::new(events, mic.clone(), other.clone(), !cfg.capture_other_side);
         let mixer_stop = stop.clone();
         let echo = cfg.echo_cancellation;
         let mixer = thread::Builder::new()
@@ -219,10 +223,14 @@ pub fn health_path(recording: &Path) -> PathBuf {
     recording.with_extension("health.json")
 }
 
-fn write_all(mut file: OpusFile, rx: Receiver<Vec<f32>>, events: Events) -> Result<Finished, Error> {
+fn write_all(mut file: OpusFile, rx: Receiver<Vec<f32>>, events: Events, mut tap: Option<mpsc::Sender<Vec<f32>>>) -> Result<Finished, Error> {
     let mut reported = false;
     for chunk in rx {
         file.push(&chunk)?;
+        // Whoever listens may stop listening; the file goes on regardless.
+        if tap.as_ref().is_some_and(|t| t.send(chunk.clone()).is_err()) {
+            tap = None;
+        }
         if !reported {
             if let Some(e) = file.disk_error() {
                 reported = true;
@@ -245,7 +253,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s2 = seen.clone();
         let events: Events = Arc::new(move |e| s2.lock().unwrap().push(e));
-        let cfg = RecorderConfig { path: path.clone(), mic_device: None, capture_other_side: true, echo_cancellation: true, writing_app: "test".into() };
+        let cfg = RecorderConfig { path: path.clone(), mic_device: None, capture_other_side: true, echo_cancellation: true, writing_app: "test".into(), tap: None };
         // Microphone: 440 Hz at 44.1 kHz; call: 1 kHz at 48 kHz, silent for the first second.
         let starters = fake::starters(fake::Tone { rate: 44_100, hz: 440.0, silent_until_ms: 0 }, Some(fake::Tone { rate: 48_000, hz: 1_000.0, silent_until_ms: 1_000 }));
         let rec = Recorder::start_with(cfg, events, starters).unwrap();
@@ -264,12 +272,27 @@ mod tests {
     }
 
     #[test]
+    fn the_tap_gets_what_the_file_gets() {
+        let path = crate::webm::tests::temp_path("tap.webm");
+        let (tx, rx) = mpsc::channel();
+        let cfg = RecorderConfig { path: path.clone(), mic_device: None, capture_other_side: true, echo_cancellation: false, writing_app: "test".into(), tap: Some(tx) };
+        let starters = fake::starters(fake::Tone { rate: 48_000, hz: 300.0, silent_until_ms: 0 }, Some(fake::Tone { rate: 48_000, hz: 1_000.0, silent_until_ms: 0 }));
+        let rec = Recorder::start_with(cfg, Arc::new(|_| {}), starters).unwrap();
+        thread::sleep(Duration::from_millis(1_000));
+        let done = rec.stop().unwrap();
+        // The tap's sender is gone once the recording stopped: the loop ends.
+        let samples: usize = rx.iter().map(|c| c.len()).sum();
+        let ms = samples as u64 / 2 / 48;
+        assert!(ms.abs_diff(done.duration_ms) <= 30, "tap {ms} ms, file {} ms", done.duration_ms);
+    }
+
+    #[test]
     fn falls_back_to_microphone_only() {
         let path = crate::webm::tests::temp_path("mono.webm");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s2 = seen.clone();
         let events: Events = Arc::new(move |e| s2.lock().unwrap().push(e));
-        let cfg = RecorderConfig { path: path.clone(), mic_device: None, capture_other_side: true, echo_cancellation: true, writing_app: "test".into() };
+        let cfg = RecorderConfig { path: path.clone(), mic_device: None, capture_other_side: true, echo_cancellation: true, writing_app: "test".into(), tap: None };
         let rec = Recorder::start_with(cfg, events, fake::starters(fake::Tone { rate: 48_000, hz: 300.0, silent_until_ms: 0 }, None)).unwrap();
         assert_eq!(rec.layout(), ChannelLayout::Mono);
         thread::sleep(Duration::from_millis(500));
@@ -280,10 +303,32 @@ mod tests {
     }
 
     #[test]
+    fn an_in_person_meeting_records_the_microphone_only_and_says_the_room_was_recorded() {
+        let path = crate::webm::tests::temp_path("room.webm");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        let events: Events = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let (tx, rx) = mpsc::channel();
+        let cfg = RecorderConfig { path: path.clone(), mic_device: None, capture_other_side: false, echo_cancellation: true, writing_app: "test".into(), tap: Some(tx) };
+        let tone = || fake::Tone { rate: 48_000, hz: 300.0, silent_until_ms: 0 };
+        // The computer's own sound could be recorded, and must not be.
+        let rec = Recorder::start_with(cfg, events, fake::starters(tone(), Some(tone()))).unwrap();
+        assert_eq!(rec.layout(), ChannelLayout::Mono);
+        thread::sleep(Duration::from_millis(2_500));
+        let done = rec.stop().unwrap();
+        assert_eq!(crate::webm::read_packets(&done.path).unwrap().0, 1);
+        assert!(done.health.other.is_none());
+        assert!(done.health.ok, "{}", done.health.verdict);
+        assert_eq!(done.health.verdict, "The room was recorded.");
+        assert!(!seen.lock().unwrap().iter().any(|e| matches!(e, RecorderEvent::Notice { .. })));
+        assert!(rx.iter().map(|c| c.len()).sum::<usize>() > 48_000, "the live text gets the one channel");
+    }
+
+    #[test]
     fn echo_cancellation_can_be_turned_off() {
         let path = crate::webm::tests::temp_path("no-echo.webm");
         let events: Events = Arc::new(|_| {});
-        let cfg = RecorderConfig { path: path.clone(), mic_device: None, capture_other_side: true, echo_cancellation: false, writing_app: "test".into() };
+        let cfg = RecorderConfig { path: path.clone(), mic_device: None, capture_other_side: true, echo_cancellation: false, writing_app: "test".into(), tap: None };
         let starters = fake::starters(fake::Tone { rate: 48_000, hz: 300.0, silent_until_ms: 0 }, Some(fake::Tone { rate: 48_000, hz: 1_000.0, silent_until_ms: 0 }));
         let rec = Recorder::start_with(cfg, events, starters).unwrap();
         thread::sleep(Duration::from_millis(500));
@@ -296,7 +341,7 @@ mod tests {
     fn discard_removes_the_files() {
         let path = crate::webm::tests::temp_path("discard.webm");
         let events: Events = Arc::new(|_| {});
-        let cfg = RecorderConfig { path: path.clone(), mic_device: None, capture_other_side: false, echo_cancellation: false, writing_app: "test".into() };
+        let cfg = RecorderConfig { path: path.clone(), mic_device: None, capture_other_side: false, echo_cancellation: false, writing_app: "test".into(), tap: None };
         let rec = Recorder::start_with(cfg, events, fake::starters(fake::Tone { rate: 48_000, hz: 300.0, silent_until_ms: 0 }, None)).unwrap();
         thread::sleep(Duration::from_millis(200));
         rec.discard().unwrap();

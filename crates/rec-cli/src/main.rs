@@ -118,6 +118,7 @@ fn record(args: &[String]) -> i32 {
         capture_other_side: other_side,
         echo_cancellation: echo,
         writing_app: format!("notizli-rec {}", env!("CARGO_PKG_VERSION")),
+        tap: None,
     };
     let recorder = match Recorder::start(cfg, events) {
         Ok(r) => r,

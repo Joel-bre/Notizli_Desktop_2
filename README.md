@@ -20,6 +20,7 @@ To try it: [TESTING.md](TESTING.md).
 | `crates/engine` | Recording engine: capture per platform, mixer, Opus encoder, crash-safe WebM writer, health report. |
 | `crates/core` | notizli.ch API (pairing, upload, upcoming meetings), pairing links, device token in the OS credential store, the queue of recordings waiting for upload. |
 | `crates/rec-cli` | `notizli-rec`: records to a file and prints a plain result. A hardware check without the app; `record-test.bat` runs it by double-click on Windows. |
+| `crates/asr` | Transcription on this computer (0.6.0): the same Parakeet models, pause cutting and speaker separation as notizli.ch's "On this computer" in the browser, run natively with ONNX Runtime. `notizli-asr-bench` measures speed and compares with a browser transcript; `speed-test.bat` runs it by drag-and-drop on Windows. |
 | `app/src-tauri` | The app's Rust side: commands for the window, uploader, deep links, keep-awake, quit guard, call detection, the "Record this call?" box, the menu bar icon. |
 | `app/ui` | The window: plain HTML/CSS/JS in the Notizli brand (no framework, no build step). |
 
@@ -66,6 +67,17 @@ To try it: [TESTING.md](TESTING.md).
   sides every 10 s, what was being recorded, device switches, gaps, and a plain
   verdict. It contains no audio and no words.
 
+## Online call or in person
+
+The window asks which one it is. "In person" records the microphone only (one
+channel, never the computer's own sound); the speakers are told apart by voice,
+like the other side of a call. It is selected by itself when the calendar
+meeting on now has no video link and no call app or browser is using a
+microphone; Record in the box for such a meeting does the same. During an
+in-person recording "The call ended" never appears, and if a call app or
+browser holds the microphone for 10 s the window warns that the other side
+isn't recorded.
+
 ## Call detection
 
 Notizli starts at login and lives in the menu bar / notification area
@@ -80,12 +92,17 @@ looks at window titles, websites or sound.
   Not now, gone after 60 s, asked once per call).
 - While recording, when every call app and browser has let go for 5 s: "The
   call ended. Finishing in 60 seconds" (Finish now / Keep recording); with no
-  answer it finishes and uploads. A recording without a call never ends by
-  itself.
+  answer it finishes and uploads.
+- Any recording, with or without a call, after 4 hours: "Still recording?"
+  (Finish now / Keep recording); with no answer it finishes after 10 minutes,
+  while a call still fits the cloud's 200 MB. "Keep recording" asks again 4
+  hours later. Always on, also unpaired (`LongWatcher`).
 - It never records without a click (Swiss law requires consent).
 - Switches in the window: "Ask me to record when a call or meeting starts", "Open
   Notizli when I log in" (both on by default). Only while paired.
 - `notizli-rec calls` prints what detection sees, for checking a computer.
+- Debug builds: `NOTIZLI_FAKE_HOURS=<h>` pretends a recording started that
+  much earlier, to try "Still recording?".
 - Debug builds: `NOTIZLI_FAKE_CALL=<seconds>` pretends Zoom holds the
   microphone for that long, to try the box without a call.
 
@@ -135,6 +152,47 @@ manager. **If the key is lost, installed copies can never update again**
 `version` in `Cargo.toml`.
 
 Design: `docs/superpowers/specs/2026-10-12-auto-update-design.md`.
+
+## Transcription on this computer (0.6.0)
+
+Settings: **Transcription** "On this computer" or "Notizli cloud (EU)", and
+**Language** "Any language" or "Swiss German" (Swiss German is on this
+computer only). The choice is fixed per recording when it starts.
+
+- The speech models (about 700 MB per language) download once from
+  `notizli.ch/asr-assets/m/…` into `<app data>/models`, resuming after a break
+  and checked against sizes and SHA-256 in `crates/asr/src/models.rs`.
+- After Stop, the uploader transcribes the saved WebM here (processor only),
+  keeps the text as `unsent/<id>.transcript.json`, and sends it to
+  `POST /api/public/recorder/transcript` (JSON, device token). The text
+  shows in the window while the meeting runs (memory only).
+- The finished text stays on the screen until the user closes it (memory only);
+  the file is deleted once it is sent. With "Ask me first" (Settings, "When a
+  transcript is ready") it isn't sent: the recording gets status `held` and
+  waits in Settings, "Saved transcripts", until the user sends or deletes it.
+  Its sound goes after the same 24 hours. A recording without any speech is
+  kept there too, as there is nothing to send.
+- After the 202 the sound stays in `unsent/` for 24 hours (status `sent`; a
+  setting deletes it right away), for cloud recordings too. "Transcribe again"
+  sends new text, or the sound for the cloud, with the `meeting_id` it
+  replaces; `POST /api/public/recorder/again` is asked first, so a server
+  without the feature never makes a second meeting.
+- Limits: the cloud takes 200 MB of sound (not uploaded when over it; the
+  window offers "Transcribe on this computer"), and notizli.ch keeps texts of
+  up to 12 hours or 1 million characters. Over those, the recording stays in
+  `unsent/` (status `too_large`) until the user deletes it; no retries.
+- A recording that starts while a transcription runs stops it; it starts again
+  after the recording.
+- Measured on an M-series Mac: 26–46x real time (an hour of meeting in about
+  1.3–2.3 minutes), 1.2–2.9 GB memory at the peak; text within 3–6 % of the
+  browser's words on the same files (rounding differences, same timings).
+- Processor only on purpose: ONNX Runtime's automatic device choice handed the
+  encoder to Core ML, which compiled a copy per input length and reached 15 GB.
+
+Credits: NVIDIA Parakeet TDT 0.6B v3 (CC BY 4.0); Swiss German fine-tune by
+Flurin17 (CC BY-NC 4.0, used with the author's agreement); Silero VAD (MIT);
+pyannote segmentation 3.0 (MIT); WeSpeaker ResNet34 (CC BY 4.0); ONNX Runtime
+(MIT).
 
 ## Server contract (unchanged)
 
@@ -215,4 +273,5 @@ only while this repository is public.
 - **macOS universal build** (Intel Macs): currently Apple Silicon only.
 - **Noise suppression** (echo cancellation is done; see "How recording works").
 - **Separate-track transcription on the server** (room vs. online speakers).
-- **On-device transcription** ("private mode"), for later.
+- **Graphics chip / Neural Engine** for on-device transcription (processor
+  only in 0.6.0).

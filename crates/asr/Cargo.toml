@@ -1,0 +1,39 @@
+[package]
+name = "notizli-asr"
+description = "Transcribes a finished recording on this computer: the same Parakeet models and pause cutting as notizli.ch's in-browser transcription."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["opus"]
+# Reading the app's own WebM/Opus recordings needs libopus (built with CMake).
+opus = ["dep:opus"]
+
+[dependencies]
+notizli-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+# ONNX Runtime 1.31, prebuilt and linked into the program at build time
+# (static, so the installer needs no extra library files). Processor only in
+# 0.6.0: the speech model on the Neural Engine (Core ML) took 15 GB.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "api-31"] }
+rustfft = "6.4"
+rubato = "0.16"
+hound = "3.5"
+opus = { version = "0.4", optional = true }
+# Peak memory in the test tool.
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "notizli-asr-bench"
+path = "src/bin/notizli-asr-bench.rs"

@@ -7,25 +7,31 @@
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <div class="brand">Notizli<span class="accent">.</span><span class="tag">desktop recorder</span></div>
+  <header class="top">
+    <div class="brand">Notizli<span class="accent">.</span></div>
+    <div class="top-right">
+      <span class="account" id="account"></span>
+      <button class="gear" id="settings-btn" aria-label="Settings" title="Settings" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.2 2h-.4a2 2 0 0 0-2 2v.2a2 2 0 0 1-1 1.7l-.4.3a2 2 0 0 1-2 0l-.2-.1a2 2 0 0 0-2.7.7l-.2.4a2 2 0 0 0 .7 2.7l.2.1a2 2 0 0 1 1 1.7v.5a2 2 0 0 1-1 1.8l-.2.1a2 2 0 0 0-.7 2.7l.2.4a2 2 0 0 0 2.7.7l.2-.1a2 2 0 0 1 2 0l.4.3a2 2 0 0 1 1 1.7v.2a2 2 0 0 0 2 2h.4a2 2 0 0 0 2-2v-.2a2 2 0 0 1 1-1.7l.4-.3a2 2 0 0 1 2 0l.2.1a2 2 0 0 0 2.7-.7l.2-.4a2 2 0 0 0-.7-2.7l-.2-.1a2 2 0 0 1-1-1.7v-.5a2 2 0 0 1 1-1.8l.2-.1a2 2 0 0 0 .7-2.7l-.2-.4a2 2 0 0 0-2.7-.7l-.2.1a2 2 0 0 1-2 0l-.4-.3a2 2 0 0 1-1-1.7V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+      </button>
+      <button class="link" id="settings-done-btn" hidden>Done</button>
+    </div>
+  </header>
   <div class="banner" id="update-banner" hidden>
     <span id="update-text"></span>
     <button class="link" id="update-btn">Restart to update</button>
   </div>
 
   <!-- ============ NOT PAIRED ============ -->
-  <section class="frame" id="s-unpaired" hidden>
+  <section id="s-unpaired" hidden>
     <div class="unsent" data-unsent hidden></div>
     <h2>Connect this app to your account</h2>
-    <p class="muted">
-      Recordings are transcribed into minutes and action items on your Notizli account,
-      so pair this computer first.
-    </p>
+    <p class="muted">Your meetings, minutes and tasks go to your Notizli account, so pair this computer first.</p>
     <button class="primary block" id="pair-btn">Pair with my account</button>
 
     <div class="divider"><span>or paste a pairing token</span></div>
-    <input type="text" id="token-input" placeholder="ccp_pair_…" spellcheck="false" autocomplete="off" />
-    <button class="block" id="submit-token-btn" style="margin-top:10px">Pair with this token</button>
+    <input type="text" id="token-input" placeholder="ccp_pair_…" aria-label="Pairing token" spellcheck="false" autocomplete="off" />
+    <button class="block" id="submit-token-btn">Pair with this token</button>
     <p class="muted warn-text" id="token-msg" hidden></p>
     <p class="fineprint">
       "Pair with my account" opens <code>notizli.ch/pair</code> in your browser. Click
@@ -34,70 +40,153 @@
     </p>
   </section>
 
-  <!-- ============ IDLE ============ -->
-  <section class="frame" id="s-idle" hidden>
-    <div class="paired-row" id="paired-row"><span class="dot ok"></span><span id="paired-label">Paired</span></div>
+  <!-- ============ BEFORE RECORDING ============ -->
+  <section id="s-idle" hidden>
     <div class="banner" id="unpaired-banner" hidden>
       <span>Not paired: recordings stay on this computer until you pair.</span>
       <button class="link" id="banner-pair-btn">Pair now</button>
     </div>
     <div class="unsent" data-unsent hidden></div>
-    <h2>Record this meeting</h2>
-    <p class="muted">
-      Notizli records your microphone and the sound of the call, on two separate
-      channels of one file, and saves it on this computer before uploading.
-    </p>
+    <div class="banner" id="held-banner" hidden>
+      <span id="held-text"></span>
+      <button class="link" id="held-btn">Open</button>
+    </div>
+    <h2 id="record-title">Record a meeting</h2>
+    <div class="kinds" role="group" aria-labelledby="record-title">
+      <button class="pill" data-kind="call" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>Online call</button>
+      <button class="pill" data-kind="room" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.8a3.5 3.5 0 0 1 0 6.4M18 14.2a6.5 6.5 0 0 1 3.5 5.8"/></svg>In person</button>
+    </div>
+    <p class="muted" id="kind-text"></p>
 
-    <label class="check-row" id="meeting-choice" hidden><input type="checkbox" id="meeting-tick" checked /> <span>This recording is for: <strong id="meeting-line"></strong></span></label>
+    <div class="card meeting" id="meeting-choice" hidden>
+      <input type="checkbox" id="meeting-tick" checked />
+      <label for="meeting-tick"><strong id="meeting-line"></strong><small>On now, from your calendar</small></label>
+      <button class="link" id="rename-btn">Rename</button>
+    </div>
     <p class="muted" id="next-meeting" hidden></p>
     <p class="muted" id="connect-calendar" hidden>Connect your calendar so recordings are linked to their meeting. <button class="link" id="connect-calendar-btn">Connect…</button></p>
+    <div id="title-field">
+      <label class="field" for="meeting-name">Meeting title (optional)</label>
+      <input type="text" id="meeting-name" maxlength="200" placeholder="Acme, pricing call" spellcheck="false" />
+    </div>
 
-    <label class="field" for="meeting-name">Meeting title — optional</label>
-    <input type="text" id="meeting-name" maxlength="200" placeholder="Acme — pricing call" spellcheck="false" />
+    <div role="group" aria-labelledby="lang-label">
+      <p class="field" id="lang-label">Language of the meeting</p>
+      <div class="pills">
+        <button class="pill" data-lang="any" aria-pressed="false">Any language</button>
+        <button class="pill" data-lang="swiss-german" aria-pressed="false">Swiss German</button>
+      </div>
+    </div>
 
-    <label class="field" for="device">Microphone</label>
-    <select id="device"><option value="">Default microphone</option></select>
-    <label class="check-row"><input type="checkbox" id="ask-on-calls" /> Ask me to record when a call or meeting starts</label>
-    <label class="check-row"><input type="checkbox" id="echo-cancellation" /> Remove the call's sound from my microphone</label>
-    <label class="check-row"><input type="checkbox" id="open-at-login" /> Open Notizli when I log in</label>
+    <div role="group" aria-labelledby="place-label">
+      <p class="field" id="place-label">Where it is transcribed</p>
+      <div class="places">
+        <button class="place" data-place="device" aria-pressed="false">
+          <span class="place-head"><strong>On this computer</strong><span class="good">Free</span></span>
+          <span id="device-text">The sound stays here. Only the text is sent.</span>
+          <span class="good small" id="place-tip" hidden>Recommended for Swiss German</span>
+        </button>
+        <button class="place" data-place="cloud" aria-pressed="false">
+          <span class="place-head"><strong>Cloud (EU)</strong><span id="cloud-price">Uses your hours</span></span>
+          <span id="cloud-text">The sound is uploaded, and deleted there within 24 hours.</span>
+        </button>
+      </div>
+    </div>
+    <div id="models-line" hidden>
+      <p class="muted"><span id="models-text"></span> <button class="link" id="models-btn" hidden>Download now</button></p>
+      <div class="track" id="models-track" hidden><div class="fill signal" id="models-fill"></div></div>
+    </div>
 
-    <button class="primary block" id="record-btn">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M4.93 19.07A10 10 0 0 1 4.93 4.93M7.76 16.24a6 6 0 0 1 0-8.49M16.24 7.76a6 6 0 0 1 0 8.49M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
-      Start recording
-    </button>
-    <button class="block" id="unpair-btn" style="margin-top:10px">Unpair</button>
-    <p class="fineprint" id="platform-hint"></p>
+    <button class="primary block" id="record-btn">Start recording</button>
+    <p class="muted center">Microphone: <span id="mic-line">default</span>. <button class="link" id="mic-change-btn">Change</button></p>
+    <p class="muted center" id="platform-hint" hidden></p>
+
+    <div id="recent" hidden>
+      <p class="field">Recent recordings</p>
+      <ul class="rows" id="recent-list"></ul>
+    </div>
+  </section>
+
+  <!-- ============ SETTINGS ============ -->
+  <section id="s-settings" hidden>
+    <h2>Settings</h2>
+    <p class="field">Recording</p>
+    <div class="set">
+      <label for="device"><strong>Microphone</strong></label>
+      <select id="device"><option value="">Default microphone</option></select>
+    </div>
+    <div class="set">
+      <label for="echo-cancellation"><strong>Remove the call's sound from my microphone</strong><small>For calls on loudspeakers. Applies from the next recording.</small></label>
+      <input type="checkbox" class="switch" role="switch" id="echo-cancellation" />
+    </div>
+    <div class="set">
+      <label for="ask-on-calls"><strong>Ask me to record when a call or meeting starts</strong></label>
+      <input type="checkbox" class="switch" role="switch" id="ask-on-calls" />
+    </div>
+    <div class="set">
+      <label for="open-at-login"><strong>Open Notizli when I log in</strong></label>
+      <input type="checkbox" class="switch" role="switch" id="open-at-login" />
+    </div>
+
+    <p class="field">Transcripts made on this computer</p>
+    <div class="set">
+      <label for="when-ready"><strong>When a transcript is ready</strong><small>Notizli writes the minutes and tasks once it is sent</small></label>
+      <select id="when-ready"><option value="send">Send it automatically</option><option value="ask">Ask me first</option></select>
+    </div>
+    <div id="saved" hidden>
+      <p class="field">Saved transcripts</p>
+      <ul class="rows" id="saved-list"></ul>
+      <p class="muted">Only on this computer, until you send or delete them.</p>
+    </div>
+
+    <p class="field">Sound on this computer</p>
+    <div class="set">
+      <label for="keep-sound"><strong>Keep the sound after transcribing</strong><small>So you can transcribe a meeting again another way. About 45 MB per hour of call.</small></label>
+      <select id="keep-sound"><option value="24">24 hours</option><option value="0">Delete right away</option></select>
+    </div>
+
+    <p class="field">This computer</p>
+    <div class="set">
+      <span><strong>Speech models</strong><small id="set-models"></small></span>
+    </div>
+    <div class="set" id="set-account">
+      <span><strong id="set-email"></strong><small>Recordings go to this account</small></span>
+      <span class="set-links"><button class="link" id="switch-btn">Switch account</button><button class="link" id="unpair-btn">Unpair</button></span>
+    </div>
+    <div class="foot"><span id="version"></span><button class="link" id="diagnostics-btn">Diagnostics</button></div>
   </section>
 
   <!-- ============ STARTING ============ -->
-  <section class="frame" id="s-starting" hidden>
+  <section id="s-starting" hidden>
     <div class="status-line"><span class="pulse"></span>Starting…</div>
-    <p class="muted" style="margin-top:14px" id="starting-text"></p>
+    <p class="muted" id="starting-text"></p>
   </section>
 
   <!-- ============ RECORDING ============ -->
-  <section class="frame" id="s-recording" hidden>
+  <section id="s-recording" hidden>
     <div class="row-head">
       <div>
         <div class="status-line"><span class="pulse"></span><span id="rec-label">Recording</span></div>
         <div class="timer" id="timer">00:00</div>
       </div>
       <button class="primary" id="stop-btn">
-        <svg viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="1"/></svg>
-        Finish and transcribe
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+        Finish
       </button>
     </div>
     <p class="rec-title" id="rec-title"></p>
-    <p class="rec-meeting" id="rec-meeting" hidden><span id="rec-meeting-text"></span> <button class="link" id="not-meeting-btn">Not this meeting</button></p>
+    <p class="muted" id="rec-meeting" hidden><span id="rec-meeting-text"></span> <button class="link" id="not-meeting-btn">Not this meeting</button></p>
 
-    <div class="meters">
+    <div class="meters" id="meters">
       <div>
-        <div class="meter-label"><span>You — microphone</span><span class="hint" id="mic-name"></span></div>
+        <div class="meter-label" id="mic-label">You</div>
         <div class="track"><div class="fill" id="mic-fill"></div></div>
+        <div class="hint" id="mic-name"></div>
       </div>
-      <div>
-        <div class="meter-label"><span>Other side — the call</span><span class="hint" id="other-name"></span></div>
+      <div id="other-meter">
+        <div class="meter-label">Other side</div>
         <div class="track"><div class="fill" id="other-fill"></div></div>
+        <div class="hint" id="other-name"></div>
       </div>
     </div>
     <p class="warning" id="silent-warning" hidden>
@@ -105,55 +194,121 @@
       sound plays on this computer (and not on a phone or another device).
     </p>
 
-    <div class="rec-foot">
-      <span id="rec-status">Saved as you go. Uploads when you finish.</span>
+    <p class="warning" id="call-warning" hidden></p>
+
+    <div class="card transcript" id="rec-live" hidden>
+      <div class="transcript-head"><strong>Transcript</strong><small id="rec-live-note"></small></div>
+      <div class="transcript-text" id="rec-live-text" tabindex="0" aria-label="Transcript so far"></div>
+    </div>
+    <p class="muted" id="rec-later" hidden></p>
+
+    <div class="foot">
+      <span id="rec-status">Saved on this computer as you go</span>
       <button class="link" id="discard-btn">Discard</button>
     </div>
   </section>
 
   <!-- ============ UPLOADING ============ -->
-  <section class="frame" id="s-uploading" hidden>
+  <section id="s-uploading" hidden>
     <div class="status-line"><span class="pulse"></span><span id="upload-label">Saving…</span></div>
-    <h2 style="margin-top:12px" id="upload-title"></h2>
-    <div class="track" style="margin-top:18px"><div class="fill" id="upload-fill"></div></div>
+    <h2 id="upload-title"></h2>
+    <div class="track"><div class="fill signal" id="upload-fill"></div></div>
     <p class="muted" id="upload-detail">The recording is safe on this computer.</p>
     <p class="check" id="upload-check" hidden></p>
+    <div class="card transcript" id="upload-live" hidden>
+      <div class="transcript-head"><strong>Transcript</strong><small>Draft, improved when finished</small></div>
+      <div class="transcript-text" tabindex="0" aria-label="Transcript"></div>
+    </div>
+    <div class="foot" id="upload-again" hidden><span>The text on Notizli stays until the new one is ready</span><button class="link" id="again-cancel-btn">Cancel</button></div>
+    <button class="block" id="upload-back-btn">Record another</button>
+  </section>
+
+  <!-- ============ TRANSCRIPT READY, NOT SENT ============ -->
+  <section id="s-ready" hidden>
+    <div class="icon-row">
+      <span class="tick" id="ready-tick"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></span>
+      <div>
+        <h2 id="ready-title"></h2>
+        <p class="muted" id="ready-text"></p>
+        <p class="check" id="ready-check" hidden></p>
+      </div>
+    </div>
+    <div class="card info" id="send-info" hidden>
+      <button class="x" id="send-info-close" aria-label="Close" title="Close">×</button>
+      <strong>Get more out of it with Notizli</strong>
+      <ul>
+        <li>Misheard words corrected, speakers named where possible</li>
+        <li>Minutes, decisions and tasks written for you</li>
+        <li>All your meetings in one place, easy to search</li>
+      </ul>
+      <button class="link" id="send-info-never">Don't show this again</button>
+    </div>
+    <div class="two" id="ready-actions">
+      <button class="primary" id="ready-send-btn">Send to Notizli</button>
+      <button data-copy>Copy text</button>
+    </div>
+    <div class="card transcript" id="ready-card" hidden>
+      <div class="transcript-head"><strong>Transcript</strong><small>Final text</small></div>
+      <div class="transcript-text" tabindex="0" aria-label="Transcript"></div>
+    </div>
+    <div class="foot"><span id="ready-note">Not sent? It stays in Settings, Saved transcripts</span><button class="link" id="ready-close-btn">Close</button></div>
   </section>
 
   <!-- ============ DONE ============ -->
-  <section class="frame" id="s-done" hidden>
+  <section id="s-done" hidden>
     <div class="icon-row">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+      <span class="tick"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></span>
       <div>
-        <h2 id="done-title">Uploaded — transcription started</h2>
-        <p class="muted" id="done-text">
-          Minutes and action items appear on the meeting page once the transcript is ready.
-        </p>
+        <h2 id="done-title"></h2>
+        <p class="muted" id="done-text"></p>
         <p class="check" id="done-check" hidden></p>
-        <div class="btn-group">
-          <button class="primary" id="open-meeting-btn">Open meeting</button>
-          <button class="primary" id="done-pair-btn" hidden>Pair with my account</button>
-          <button id="record-another-btn">Record another</button>
-        </div>
       </div>
     </div>
+    <div class="two">
+      <button class="primary" id="open-meeting-btn">Open meeting</button>
+      <button class="primary" id="done-pair-btn" hidden>Pair with my account</button>
+      <button data-copy id="done-copy-btn" hidden>Copy text</button>
+      <button id="record-another-btn">Record another</button>
+    </div>
+    <div class="card transcript" id="done-card" hidden>
+      <div class="transcript-head"><strong>Transcript</strong><small>Final text</small></div>
+      <div class="transcript-text" tabindex="0" aria-label="Transcript"></div>
+    </div>
+    <button class="block" id="done-close-btn" hidden>Record another</button>
+
+    <div class="card again" id="again" hidden>
+      <strong>Text not good enough?</strong>
+      <p class="muted">Transcribe it again another way. The new text replaces the old one in the same meeting, and the minutes are made again. Changes you made to them are lost.</p>
+      <button class="block" id="again-open-btn">Transcribe again…</button>
+      <div id="again-choice">
+      <p class="warning" id="again-error" hidden></p>
+      <div role="radiogroup" aria-label="How to transcribe it again">
+        <label class="option" data-method="any"><input type="radio" name="again" value="any" /><span><strong>Any language, on this computer</strong><small></small></span></label>
+        <label class="option" data-method="swiss-german"><input type="radio" name="again" value="swiss-german" /><span><strong>Swiss German, on this computer</strong><small></small></span></label>
+        <label class="option" data-method="cloud"><input type="radio" name="again" value="cloud" /><span><strong>Cloud (EU)</strong><small></small></span></label>
+      </div>
+      <button class="block" id="again-btn">Transcribe again</button>
+      </div>
+    </div>
+    <div class="foot" id="kept-foot" hidden><span id="kept-text"></span><button class="link" id="delete-sound-btn">Delete now</button></div>
   </section>
 
   <!-- ============ ERROR ============ -->
-  <section class="frame" id="s-error" hidden>
+  <section id="s-error" hidden>
     <div class="icon-row">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.46 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4M12 17h.01"/></svg>
-      <div style="min-width:0">
+      <span class="tick bad"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6v7M12 17.5h.01"/></svg></span>
+      <div>
         <h2 id="error-title">That didn't work</h2>
         <p class="muted" id="error-msg"></p>
         <p class="muted" id="error-note" hidden></p>
-        <div class="btn-group">
-          <button class="primary" id="error-retry-btn" hidden>Try upload again</button>
-          <button class="primary" id="error-pair-btn" hidden>Pair again</button>
-          <button id="error-save-btn" hidden>Save a copy…</button>
-          <button id="error-back-btn">Back</button>
-        </div>
       </div>
+    </div>
+    <div class="btn-group">
+      <button class="primary" id="error-retry-btn" hidden>Try again</button>
+      <button class="primary" id="error-here-btn" hidden>Transcribe on this computer</button>
+      <button class="primary" id="error-pair-btn" hidden>Pair again</button>
+      <button id="error-save-btn" hidden>Save a copy…</button>
+      <button id="error-back-btn">Back</button>
     </div>
   </section>
 
@@ -170,8 +325,7 @@
     </div>
   </div>
 
-  <div class="toast" id="toast" hidden></div>
-  <div class="version"><span id="version"></span> · <button class="link" id="diagnostics-btn">Diagnostics</button></div>
+  <div class="toast" id="toast" role="status" hidden></div>
 
   <script src="./app.js"></script>
 </body>

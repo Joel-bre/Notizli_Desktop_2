@@ -33,6 +33,8 @@ pub enum View {
         from_calendar: bool,
     },
     Countdown { seconds: u64 },
+    /// A recording that has been running for hours.
+    StillRecording { hours: u64, seconds: u64 },
 }
 
 impl View {
@@ -48,6 +50,10 @@ impl View {
     /// The box asks about a meeting with no video link (not about a call).
     pub fn asks_about_meeting(&self) -> bool {
         matches!(self, View::Ask { from_calendar: true, .. })
+    }
+
+    pub fn still_recording(&self) -> bool {
+        matches!(self, View::StillRecording { .. })
     }
 
     /// The in-person box for this meeting.
@@ -126,6 +132,10 @@ pub fn hide_in_person(app: &AppHandle) {
 
 pub fn countdown(app: &AppHandle, seconds: u64) {
     show(app, View::Countdown { seconds });
+}
+
+pub fn still_recording(app: &AppHandle, hours: u64, seconds: u64) {
+    show(app, View::StillRecording { hours, seconds });
 }
 
 pub fn hide(app: &AppHandle) {

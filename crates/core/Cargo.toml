@@ -18,6 +18,7 @@ tokio = { version = "1", features = ["fs", "io-util", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
 futures-util = { version = "0.3", default-features = false }
 keyring = "4"
+sha2 = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["fs", "io-util", "time", "macros", "rt-multi-thread", "net"] }

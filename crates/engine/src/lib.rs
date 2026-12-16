@@ -31,7 +31,7 @@ pub mod webm;
 pub use analyzer::{HealthPoint, HealthReport, SourceSummary};
 pub use echo::EchoSummary;
 pub use capture::{input_devices, mic_users, request_microphone_access, InputDevice};
-pub use detect::{classify_bundle, AppKind, CallWatcher, MicUser, WatchEvent};
+pub use detect::{classify_bundle, AppKind, CallWatcher, LongEvent, LongWatcher, MicUser, WatchEvent};
 pub use error::Error;
 pub use recorder::{ChannelLayout, Recorder, RecorderConfig, RecorderEvent, Recording};
 

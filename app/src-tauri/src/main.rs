@@ -8,6 +8,9 @@
 mod commands;
 mod calendar;
 mod detect;
+mod links;
+mod live;
+mod local;
 mod logfile;
 mod prompt;
 mod state;
@@ -25,6 +28,7 @@ fn main() {
         // Must be first: a second launch (e.g. a notizli-sh:// link on
         // Windows) hands its link to this instance instead of opening a window.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| commands::focus(app)))
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -51,11 +55,9 @@ fn main() {
                 log::info!("recovered interrupted recording {} ({} ms)", r.id, r.duration_ms);
             }
 
-            // Installers register the scheme; this also covers a copied app.
-            #[cfg(windows)]
-            if let Err(e) = app.deep_link().register_all() {
-                log::warn!("registering notizli-sh://: {e}");
-            }
+            // Installers register the scheme; this also covers a copied app,
+            // and an older recorder that registered it too.
+            links::claim(app.handle());
             let handle = app.handle().clone();
             app.deep_link().on_open_url(move |event| {
                 for url in event.urls() {
@@ -114,6 +116,7 @@ fn main() {
             commands::not_this_meeting,
             commands::quit_app,
             commands::upload_now,
+            commands::use_this_computer,
             commands::show_in_folder,
             commands::save_copy,
             commands::discard_unsent,
@@ -122,6 +125,17 @@ fn main() {
             commands::set_ask_on_calls,
             commands::set_echo_cancellation,
             commands::set_open_at_login,
+            commands::set_transcription,
+            commands::download_models,
+            commands::set_keep_sound,
+            commands::live_text,
+            commands::transcript_text,
+            commands::close_text,
+            commands::send_transcript,
+            commands::copy_transcript,
+            commands::set_ask_before_sending,
+            commands::transcribe_again,
+            commands::delete_sound,
             commands::prompt_view,
             commands::prompt_record,
             commands::prompt_dismiss,

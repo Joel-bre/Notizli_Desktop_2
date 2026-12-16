@@ -34,6 +34,33 @@ pub struct Settings {
     /// Remove the call's sound from the microphone while recording.
     #[serde(default = "yes")]
     pub echo_cancellation: bool,
+    /// Where recordings are transcribed: "cloud" (the audio goes to notizli.ch)
+    /// or "device" (on this computer; only the text is sent).
+    #[serde(default = "cloud")]
+    pub transcribe_on: String,
+    /// "any" or "swiss-german" (Swiss German is on this computer only).
+    #[serde(default = "any")]
+    pub language: String,
+    /// Hours the sound stays on this computer after it was transcribed, so it
+    /// can be transcribed again; 0 deletes it right away.
+    #[serde(default = "a_day")]
+    pub keep_sound_hours: u32,
+    /// Show a text made on this computer and wait for "Send to Notizli",
+    /// instead of sending it by itself.
+    #[serde(default)]
+    pub ask_before_sending: bool,
+}
+
+fn a_day() -> u32 {
+    24
+}
+
+fn cloud() -> String {
+    "cloud".into()
+}
+
+fn any() -> String {
+    "any".into()
 }
 
 fn yes() -> bool {
@@ -42,7 +69,7 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { paired_email: None, device_label: None, upload_url: None, mic_device: None, ask_on_calls: true, open_at_login: None, echo_cancellation: true }
+        Settings { paired_email: None, device_label: None, upload_url: None, mic_device: None, ask_on_calls: true, open_at_login: None, echo_cancellation: true, transcribe_on: cloud(), language: any(), keep_sound_hours: a_day(), ask_before_sending: false }
     }
 }
 
@@ -73,6 +100,13 @@ fn entry() -> Result<keyring::Entry, String> {
 
 /// The device token, if paired.
 pub fn load_token() -> Result<Option<String>, String> {
+    // Development builds only: a test pairing without the credential store
+    // (end-to-end tests against a local server). Release builds ignore it.
+    if cfg!(debug_assertions) {
+        if let Some(t) = std::env::var("NOTIZLI_DEV_TOKEN").ok().filter(|t| !t.is_empty()) {
+            return Ok(Some(t));
+        }
+    }
     match entry()?.get_password() {
         Ok(t) if !t.is_empty() => Ok(Some(t)),
         Ok(_) => Ok(None),
@@ -102,6 +136,13 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"paired_email":"a@b.ch"}"#).unwrap();
         assert!(old.ask_on_calls);
         assert_eq!(old.open_at_login, None);
+    }
+
+    #[test]
+    fn texts_are_sent_by_themselves_unless_asked_otherwise() {
+        assert!(!Settings::default().ask_before_sending);
+        let old: Settings = serde_json::from_str(r#"{"paired_email":"a@b.ch"}"#).unwrap();
+        assert!(!old.ask_before_sending);
     }
 
     #[test]
