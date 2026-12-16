@@ -177,6 +177,22 @@ pub fn transcribe(engine: &mut Engine, audio: &Audio, opts: &Options) -> Result<
     Ok(out)
 }
 
+/// The same from the recording's file, read piece by piece, so a long one
+/// doesn't fill the memory.
+#[cfg(feature = "opus")]
+pub fn transcribe_webm(engine: &mut Engine, path: &std::path::Path, opts: &Options) -> Result<Output, Error> {
+    let mut pieces = crate::audio::WebmPieces::open(path)?;
+    let total_s = pieces.seconds.max(1.0);
+    let mut live = Live::new(engine, opts.language, pieces.channels, opts.sides, opts.speakers);
+    while let Some(piece) = pieces.next()? {
+        live.push(&piece.iter().map(Vec::as_slice).collect::<Vec<_>>(), opts.cancel)?;
+        (opts.progress)((live.done_s() / total_s).min(1.0));
+    }
+    let out = live.finish(opts.cancel)?;
+    (opts.progress)(1.0);
+    Ok(out)
+}
+
 /// Transcription that is fed as the audio comes in (during a meeting), and
 /// finished when it ends. Feeding a recording in any piece sizes gives the
 /// same transcript as feeding it at once.

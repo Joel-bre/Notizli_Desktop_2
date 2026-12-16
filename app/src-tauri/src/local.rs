@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use notizli_asr::{audio, models, pipeline, Backend, Engine, EngineConfig, Language};
+use notizli_asr::{models, pipeline, Backend, Engine, EngineConfig, Language};
 use notizli_core::store::Meta;
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
@@ -157,8 +157,6 @@ pub async fn transcribe(app: &AppHandle, meta: &Meta) -> Result<serde_json::Valu
 
     let (app2, id, cancel) = (app.clone(), meta.id.clone(), state.local.cancel.clone());
     let ran = tauri::async_runtime::spawn_blocking(move || -> Result<(pipeline::Output, f64), notizli_asr::Error> {
-        let audio = audio::load(&path)?;
-        let seconds = audio.seconds();
         let mut engine = Engine::load(&dir, EngineConfig::full(lang, Backend::Cpu, true))?;
         let last = Mutex::new(std::time::Instant::now());
         let progress = |p: f64| {
@@ -170,7 +168,8 @@ pub async fn transcribe(app: &AppHandle, meta: &Meta) -> Result<serde_json::Valu
                 changed(&app2);
             }
         };
-        let out = pipeline::transcribe(&mut engine, &audio, &pipeline::Options { language: lang, sides, speakers: true, progress: &progress, cancel: &cancel })?;
+        let out = pipeline::transcribe_webm(&mut engine, &path, &pipeline::Options { language: lang, sides, speakers: true, progress: &progress, cancel: &cancel })?;
+        let seconds = out.stats.audio_s;
         Ok((out, seconds))
     })
     .await;
@@ -270,6 +269,11 @@ pub fn drop_live(state: &AppState, id: &str) {
             j.cancel();
         }
     }
+}
+
+/// How long the text is, counted like notizli.ch does (one space per line).
+pub fn chars(transcript: &serde_json::Value) -> usize {
+    transcript["utterances"].as_array().map_or(0, |u| u.iter().filter_map(|l| l["transcript"].as_str()).map(|t| t.encode_utf16().count() + 1).sum())
 }
 
 /// What is sent to notizli.ch: the recording's fields and the text.

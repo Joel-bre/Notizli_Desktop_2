@@ -235,61 +235,92 @@ pub fn cluster(items: &[Item], thr: f32) -> (Vec<Turn>, usize) {
         return (Vec::new(), 0);
     }
     let vec = |i: usize| items[idx[i]].vec.as_deref().unwrap_or(&[]);
-    let sim: Vec<Vec<f64>> = (0..idx.len()).map(|a| (0..idx.len()).map(|b| dot(vec(a), vec(b))).collect()).collect();
-    let mut groups: Vec<Vec<usize>> = (0..idx.len()).map(|a| vec![a]).collect();
-    let gsim = |g: &[usize], h: &[usize]| {
-        let mut s = 0f64;
-        for a in g {
-            for b in h {
-                s += sim[*a][*b];
-            }
-        }
-        s / (g.len() * h.len()) as f64
-    };
-    while groups.len() > 1 {
-        let (mut best, mut bi, mut bj) = (-2f64, 0, 1);
-        for i in 0..groups.len() {
-            for j in i + 1..groups.len() {
-                let s = gsim(&groups[i], &groups[j]);
-                if s > best {
-                    best = s;
-                    bi = i;
-                    bj = j;
+    // For groups a < b still standing, sum[a][b] adds up the likeness of every
+    // pair between them, so a merge costs one row instead of all pairs again.
+    let mut sum: Vec<Vec<f64>> = (0..idx.len()).map(|a| (0..idx.len()).map(|b| dot(vec(a), vec(b))).collect()).collect();
+    let n = idx.len();
+    let mut groups: Vec<Vec<usize>> = (0..n).map(|a| vec![a]).collect();
+    let like = |sum: &[Vec<f64>], groups: &[Vec<usize>], a: usize, b: usize| sum[a][b] / (groups[a].len() * groups[b].len()) as f64;
+    // The most alike later group of each group (the first one when equal).
+    let best_of = |sum: &[Vec<f64>], groups: &[Vec<usize>], a: usize| {
+        let mut best = (-2f64, usize::MAX);
+        for b in a + 1..n {
+            if !groups[b].is_empty() {
+                let s = like(sum, groups, a, b);
+                if s > best.0 {
+                    best = (s, b);
                 }
             }
         }
-        if best < f64::from(thr) {
+        best
+    };
+    let mut best: Vec<(f64, usize)> = (0..n).map(|a| best_of(&sum, &groups, a)).collect();
+    // Puts group b into group a; b stays behind empty.
+    let merge = |sum: &mut [Vec<f64>], groups: &mut [Vec<usize>], a: usize, b: usize| {
+        let gone = std::mem::take(&mut groups[b]);
+        groups[a].extend(gone);
+        for c in 0..n {
+            if c != a && !groups[c].is_empty() {
+                let s = sum[a][c] + sum[b][c];
+                sum[a][c] = s;
+                sum[c][a] = s;
+            }
+        }
+    };
+    loop {
+        let (mut top, mut a) = (-2f64, usize::MAX);
+        for (i, b) in best.iter().enumerate() {
+            if !groups[i].is_empty() && b.0 > top {
+                top = b.0;
+                a = i;
+            }
+        }
+        if a == usize::MAX || top < f64::from(thr) {
             break;
         }
-        let g = groups.remove(bj);
-        groups[bi].extend(g);
+        let b = best[a].1;
+        merge(&mut sum, &mut groups, a, b);
+        best[a] = best_of(&sum, &groups, a);
+        for i in (0..b).filter(|i| *i != a) {
+            if groups[i].is_empty() {
+                continue;
+            }
+            if best[i].1 == b || best[i].1 == a {
+                best[i] = best_of(&sum, &groups, i);
+            } else if i < a {
+                let s = like(&sum, &groups, i, a);
+                if s > best[i].0 || (s == best[i].0 && a < best[i].1) {
+                    best[i] = (s, a);
+                }
+            }
+        }
     }
     let dur_of = |g: &[usize]| g.iter().map(|a| items[idx[*a]].dur).sum::<f64>();
     let total: f64 = groups.iter().map(|g| dur_of(g)).sum();
     let min_dur = 4f64.max(0.03 * total);
-    while groups.len() > 1 {
+    loop {
+        let standing: Vec<usize> = (0..n).filter(|g| !groups[*g].is_empty()).collect();
         let mut si: Option<usize> = None;
-        for (i, g) in groups.iter().enumerate() {
-            if dur_of(g) < min_dur && si.is_none_or(|s| dur_of(g) < dur_of(&groups[s])) {
+        for &i in &standing {
+            if dur_of(&groups[i]) < min_dur && si.is_none_or(|s| dur_of(&groups[i]) < dur_of(&groups[s])) {
                 si = Some(i);
             }
         }
-        let Some(si) = si else { break };
+        let Some(si) = si.filter(|_| standing.len() > 1) else { break };
         let (mut bj, mut bs) = (usize::MAX, -2f64);
-        for (j, g) in groups.iter().enumerate() {
-            if j == si {
-                continue;
-            }
-            let s = gsim(&groups[si], g);
+        for &j in standing.iter().filter(|j| **j != si) {
+            let s = like(&sum, &groups, si, j);
             if s > bs {
                 bs = s;
                 bj = j;
             }
         }
-        let g = groups.remove(si);
-        let bj = if bj > si { bj - 1 } else { bj };
-        groups[bj].extend(g);
+        if bj == usize::MAX {
+            break;
+        }
+        merge(&mut sum, &mut groups, bj, si);
     }
+    groups.retain(|g| !g.is_empty());
     let mut label: Vec<Option<usize>> = vec![None; items.len()];
     for (gi, g) in groups.iter().enumerate() {
         for a in g {
@@ -398,4 +429,144 @@ pub fn attach_strays(pieces: &[StrayLine]) -> Vec<Option<usize>> {
         out.push(if stray { out[i - 1] } else { p.speaker });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The same grouping, comparing every pair again at each step (as the
+    /// website does): slow, but easy to check.
+    fn cluster_plainly(items: &[Item], thr: f32) -> (Vec<Turn>, usize) {
+        let idx: Vec<usize> = (0..items.len()).filter(|i| items[*i].vec.is_some()).collect();
+        if idx.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let vec = |i: usize| items[idx[i]].vec.as_deref().unwrap_or(&[]);
+        let sim: Vec<Vec<f64>> = (0..idx.len()).map(|a| (0..idx.len()).map(|b| dot(vec(a), vec(b))).collect()).collect();
+        let mut groups: Vec<Vec<usize>> = (0..idx.len()).map(|a| vec![a]).collect();
+        let gsim = |g: &[usize], h: &[usize]| {
+            let mut s = 0f64;
+            for a in g {
+                for b in h {
+                    s += sim[*a][*b];
+                }
+            }
+            s / (g.len() * h.len()) as f64
+        };
+        while groups.len() > 1 {
+            let (mut best, mut bi, mut bj) = (-2f64, 0, 1);
+            for i in 0..groups.len() {
+                for j in i + 1..groups.len() {
+                    let s = gsim(&groups[i], &groups[j]);
+                    if s > best {
+                        best = s;
+                        bi = i;
+                        bj = j;
+                    }
+                }
+            }
+            if best < f64::from(thr) {
+                break;
+            }
+            let g = groups.remove(bj);
+            groups[bi].extend(g);
+        }
+        let dur_of = |g: &[usize]| g.iter().map(|a| items[idx[*a]].dur).sum::<f64>();
+        let total: f64 = groups.iter().map(|g| dur_of(g)).sum();
+        let min_dur = 4f64.max(0.03 * total);
+        while groups.len() > 1 {
+            let mut si: Option<usize> = None;
+            for (i, g) in groups.iter().enumerate() {
+                if dur_of(g) < min_dur && si.is_none_or(|s| dur_of(g) < dur_of(&groups[s])) {
+                    si = Some(i);
+                }
+            }
+            let Some(si) = si else { break };
+            let (mut bj, mut bs) = (usize::MAX, -2f64);
+            for (j, g) in groups.iter().enumerate() {
+                if j == si {
+                    continue;
+                }
+                let s = gsim(&groups[si], g);
+                if s > bs {
+                    bs = s;
+                    bj = j;
+                }
+            }
+            let g = groups.remove(si);
+            let bj = if bj > si { bj - 1 } else { bj };
+            groups[bj].extend(g);
+        }
+        let mut label: Vec<Option<usize>> = vec![None; items.len()];
+        for (gi, g) in groups.iter().enumerate() {
+            for a in g {
+                label[idx[*a]] = Some(gi);
+            }
+        }
+        let first_t: Vec<f64> = groups
+            .iter()
+            .map(|g| g.iter().map(|a| items[idx[*a]].intervals[0].0).fold(f64::INFINITY, f64::min))
+            .collect();
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        order.sort_by(|a, b| first_t[*a].total_cmp(&first_t[*b]));
+        let mut remap = vec![0; groups.len()];
+        for (n, g) in order.iter().enumerate() {
+            remap[*g] = n;
+        }
+        for l in label.iter_mut().flatten() {
+            *l = remap[*l];
+        }
+        // Short voices without a fingerprint: the speaker nearest in time.
+        let mid = |it: &Item| (it.intervals[0].0 + it.intervals[it.intervals.len() - 1].1) / 2.0;
+        for i in 0..items.len() {
+            if label[i].is_some() {
+                continue;
+            }
+            let mut bd = 1e9;
+            for j in 0..items.len() {
+                if items[j].vec.is_some() && (mid(&items[j]) - mid(&items[i])).abs() < bd {
+                    bd = (mid(&items[j]) - mid(&items[i])).abs();
+                    label[i] = label[j];
+                }
+            }
+        }
+        let mut timeline: Vec<Turn> = Vec::new();
+        for (i, it) in items.iter().enumerate() {
+            let Some(spk) = label[i] else { continue };
+            for (a, b) in &it.intervals {
+                timeline.push(Turn { start: *a, end: *b, spk });
+            }
+        }
+        timeline.sort_by(|a, b| a.start.total_cmp(&b.start));
+        (timeline, groups.len())
+    }
+
+    #[test]
+    fn grouping_matches_comparing_every_pair() {
+        let mut seed = 7u64;
+        let mut r = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 2000) as f32 / 1000.0 - 1.0
+        };
+        for round in 0..60usize {
+            let n = 1 + round * 3;
+            let noise = 0.4 + (round % 8) as f32 * 0.3;
+            let voices: Vec<Vec<f32>> = (0..1 + round % 6).map(|_| (0..16).map(|_| r()).collect()).collect();
+            let items: Vec<Item> = (0..n)
+                .map(|i| {
+                    let mut v: Vec<f32> = voices[(i * 7 + i / 5) % voices.len()].iter().map(|x| x + noise * r()).collect();
+                    let l = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    v.iter_mut().for_each(|x| *x /= l);
+                    let t = i as f64 * 5.0;
+                    let dur = 0.5 + f64::from(r().abs()) * 4.0;
+                    Item { intervals: vec![(t, t + dur)], dur, vec: (i % 9 != 4).then_some(v) }
+                })
+                .collect();
+            let show = |(t, n): (Vec<Turn>, usize)| (t.iter().map(|t| format!("{:.2} {:.2} {}", t.start, t.end, t.spk)).collect::<Vec<_>>(), n);
+            assert_eq!(show(cluster(&items, 0.5)), show(cluster_plainly(&items, 0.5)), "round {round}, {n} pieces");
+        }
+    }
 }

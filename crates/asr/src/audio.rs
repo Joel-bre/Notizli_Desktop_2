@@ -63,27 +63,72 @@ fn read_wav(path: &Path) -> Result<(usize, Vec<Vec<f32>>), Error> {
 /// meeting never sits in memory at 48 kHz (2 h of stereo would be 2.7 GB).
 #[cfg(feature = "opus")]
 fn read_webm(path: &Path) -> Result<(usize, Vec<Vec<f32>>), Error> {
-    let (ch, pre_skip, packets) = notizli_engine::webm::read_packets(path)?;
-    let n = usize::from(ch.max(1));
-    let channels = if n >= 2 { opus::Channels::Stereo } else { opus::Channels::Mono };
-    let mut dec = opus::Decoder::new(48_000, channels).map_err(|e| Error::Audio(e.to_string()))?;
-    let mut conv = Converter::new(48_000, n)?;
-    let mut buf = vec![0f32; 5760 * n];
-    let mut expected_ms = 0u64;
-    let mut skip = usize::from(pre_skip) * n;
-    for (ts, p) in &packets {
-        // A gap in the file (should not happen: the mixer writes silence) stays a gap in time.
-        if *ts > expected_ms + 40 {
-            conv.push(&vec![0.0; ((*ts - expected_ms) as usize * 48) * n])?;
+    let mut pieces = WebmPieces::open(path)?;
+    let mut out = vec![Vec::new(); pieces.channels];
+    while let Some(piece) = pieces.next()? {
+        for (o, p) in out.iter_mut().zip(piece) {
+            o.extend(p);
         }
-        let got = dec.decode_float(p, &mut buf, false).map_err(|e| Error::Audio(e.to_string()))?;
-        let frame = &buf[..got * n];
-        let drop = skip.min(frame.len());
-        skip -= drop;
-        conv.push(&frame[drop..])?;
-        expected_ms = ts + (got as u64 / 48);
     }
-    Ok((SR, conv.finish()?))
+    Ok((SR, out))
+}
+
+/// The app's WebM as 16 kHz samples, about 10 s at a time: the decoded sound
+/// of a 12-hour call would be 5.5 GB.
+#[cfg(feature = "opus")]
+pub struct WebmPieces {
+    pub channels: usize,
+    /// Length of the recording.
+    pub seconds: f64,
+    packets: std::vec::IntoIter<(u64, Vec<u8>)>,
+    dec: opus::Decoder,
+    conv: Option<Converter>,
+    buf: Vec<f32>,
+    expected_ms: u64,
+    skip: usize,
+}
+
+#[cfg(feature = "opus")]
+impl WebmPieces {
+    pub fn open(path: &Path) -> Result<WebmPieces, Error> {
+        let (ch, pre_skip, packets) = notizli_engine::webm::read_packets(path)?;
+        let n = usize::from(ch.max(1));
+        let layout = if n >= 2 { opus::Channels::Stereo } else { opus::Channels::Mono };
+        Ok(WebmPieces {
+            channels: n,
+            seconds: packets.last().map_or(0.0, |(ts, _)| *ts as f64 / 1000.0),
+            packets: packets.into_iter(),
+            dec: opus::Decoder::new(48_000, layout).map_err(|e| Error::Audio(e.to_string()))?,
+            conv: Some(Converter::new(48_000, n)?),
+            buf: vec![0f32; 5760 * n],
+            expected_ms: 0,
+            skip: usize::from(pre_skip) * n,
+        })
+    }
+
+    /// The next samples, one list per channel; None at the end.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<Vec<Vec<f32>>>, Error> {
+        let n = self.channels;
+        let Some(conv) = self.conv.as_mut() else { return Ok(None) };
+        let until = self.expected_ms + 10_000;
+        for (ts, p) in self.packets.by_ref() {
+            // A gap in the file (should not happen: the mixer writes silence) stays a gap in time.
+            if ts > self.expected_ms + 40 {
+                conv.push(&vec![0.0; ((ts - self.expected_ms) as usize * 48) * n])?;
+            }
+            let got = self.dec.decode_float(&p, &mut self.buf, false).map_err(|e| Error::Audio(e.to_string()))?;
+            let frame = &self.buf[..got * n];
+            let drop = self.skip.min(frame.len());
+            self.skip -= drop;
+            conv.push(&frame[drop..])?;
+            self.expected_ms = ts + (got as u64 / 48);
+            if self.expected_ms >= until {
+                return Ok(Some(conv.ready()));
+            }
+        }
+        self.conv.take().map(Converter::finish).transpose()
+    }
 }
 
 /// Interleaved samples at `rate` in, one 16 kHz list per channel out; take

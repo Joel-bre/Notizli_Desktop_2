@@ -1,10 +1,11 @@
 //! Once a second: which call apps and browsers use the microphone, and
 //! whether to ask "Record this call?" or count down after the call ended.
 //! Only while paired and "Ask me to record when a call or meeting starts" is on.
+//! Always: "Still recording?" after 4 hours, so a forgotten recording ends.
 
 use std::time::{Duration, Instant};
 
-use notizli_engine::{mic_users, CallWatcher, MicUser, WatchEvent};
+use notizli_engine::{mic_users, CallWatcher, LongEvent, MicUser, WatchEvent};
 use tauri::{AppHandle, Manager};
 
 use crate::state::AppState;
@@ -24,11 +25,12 @@ fn run(app: &AppHandle, started: Instant) {
     loop {
         std::thread::sleep(EVERY);
         let state = app.state::<AppState>();
+        watch_length(app, &state);
         let fake = fake_users(started);
         let enabled = (state.token().is_some() || fake.is_some()) && state.settings.lock().unwrap().ask_on_calls;
         if !enabled {
             *state.watcher.lock().unwrap() = CallWatcher::default();
-            if prompt::current(app).is_some() {
+            if prompt::current(app).is_some_and(|v| !v.still_recording()) {
                 prompt::hide(app);
             }
             continue;
@@ -48,6 +50,7 @@ fn run(app: &AppHandle, started: Instant) {
             }
             Some(WatchEvent::Countdown { seconds }) => {
                 log::info!("the call ended: finishing in {seconds} s unless kept");
+                state.long.lock().unwrap().step_aside();
                 prompt::countdown(app, seconds);
             }
             Some(WatchEvent::Hide) => prompt::hide(app),
@@ -59,6 +62,40 @@ fn run(app: &AppHandle, started: Instant) {
             None => {}
         }
     }
+}
+
+/// "Still recording?" after 4 hours; without an answer the recording finishes.
+fn watch_length(app: &AppHandle, state: &AppState) {
+    let elapsed = state.recording.lock().unwrap().as_ref().map(|a| running_for(a.started));
+    let free = prompt::current(app).is_none();
+    let event = state.long.lock().unwrap().update(elapsed, free);
+    match event {
+        Some(LongEvent::Ask { hours, seconds }) => {
+            log::info!("recording for {hours} h: finishing in {seconds} s unless kept");
+            prompt::still_recording(app, hours, seconds);
+        }
+        Some(LongEvent::Hide) => {
+            if prompt::current(app).is_some_and(|v| v.still_recording()) {
+                prompt::hide(app);
+            }
+        }
+        Some(LongEvent::Finish) => {
+            log::info!("finishing: nobody answered \"Still recording?\"");
+            prompt::hide(app);
+            commands::finish_in_background(app);
+        }
+        None => {}
+    }
+}
+
+/// Debug builds: `NOTIZLI_FAKE_HOURS=<h>` pretends every recording started
+/// that much earlier, to try "Still recording?" without waiting.
+fn running_for(started: Instant) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(h) = std::env::var("NOTIZLI_FAKE_HOURS").ok().and_then(|h| h.parse::<f64>().ok()) {
+        return started.elapsed() + Duration::from_secs_f64(h * 3600.0);
+    }
+    started.elapsed()
 }
 
 /// Debug builds only: `NOTIZLI_FAKE_CALL=<seconds>` pretends Zoom uses the

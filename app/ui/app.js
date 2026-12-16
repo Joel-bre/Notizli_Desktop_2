@@ -172,10 +172,13 @@ function renderUnsent() {
     const head = document.createElement("div");
     head.className = "unsent-head";
     const text = document.createElement("span");
-    text.textContent = list.length === 1 ? "1 recording is waiting" : `${list.length} recordings are waiting`;
+    // Those over a limit aren't tried again; they only stay here.
+    const waiting = list.filter((r) => r.status === "ready").length;
+    const n = waiting || list.length;
+    text.textContent = `${n} ${n === 1 ? "recording" : "recordings"} ${waiting ? (n === 1 ? "is waiting" : "are waiting") : "not sent"}`;
     const actions = document.createElement("span");
     actions.className = "unsent-actions";
-    if (S.paired) actions.append(linkButton("Try now", () => invoke("upload_now", { id: null }).then(() => toast("Trying now…"))));
+    if (S.paired && waiting) actions.append(linkButton("Try now", () => invoke("upload_now", { id: null }).then(() => toast("Trying now…"))));
     actions.append(linkButton("Show files", () => invoke("show_in_folder", { id: null }).catch((e) => toast(errText(e)))));
     head.append(text, actions);
     const ul = document.createElement("ul");
@@ -198,7 +201,7 @@ function renderUnsent() {
       if (r.status === "too_large") {
         const e = document.createElement("div");
         e.className = "item-error";
-        e.textContent = "Too large for Notizli (200 MB max). Save a copy and keep it.";
+        e.textContent = tooBigText(r);
         li.append(e);
       } else if (r.last_error) {
         const e = document.createElement("div");
@@ -209,6 +212,7 @@ function renderUnsent() {
       const act = document.createElement("div");
       act.className = "item-actions";
       if (S.paired && r.status === "ready") act.append(linkButton("Try now", () => invoke("upload_now", { id: r.id }).then(() => toast("Trying now…"))));
+      if (S.paired && r.can_go_on_device) act.append(linkButton("Transcribe on this computer", () => useThisComputer(r.id)));
       act.append(linkButton("Save a copy…", () => saveCopy(r.id)));
       if (r.again) act.append(linkButton("Keep the old text", () => cancelAgain(r.id)));
       else act.append(
@@ -226,6 +230,23 @@ function renderUnsent() {
     }
     box.append(head, ul);
   }
+}
+
+// Why a recording stays here and isn't tried again.
+function tooBigText(r) {
+  if (r.can_go_on_device) return "Too large for the cloud (200 MB at most). It can be transcribed on this computer instead.";
+  return "Too long for one meeting (12 hours at most). It stays on this computer until you delete it.";
+}
+
+function useThisComputer(id) {
+  return invoke("use_this_computer", { id })
+    .then(() => {
+      if (mode && mode.error) mode = null;
+      const more = S.local && !S.local.models_ready ? " The speech models are downloaded first." : "";
+      toast(`Transcribing on this computer.${more}`);
+      return refresh();
+    })
+    .catch((e) => toast(errText(e)));
 }
 
 function linkButton(label, onClick) {
@@ -535,7 +556,11 @@ function renderAgain(kept) {
   const about = {
     any: "Free. For meetings that switch languages.",
     "swiss-german": "Free. Best for meetings mostly in Swiss German.",
-    cloud: kept.cloud ? `Uploads the sound and uses ${min} min of your hours.` : "No longer possible: the sound is deleted soon.",
+    cloud: kept.cloud
+      ? `Uploads the sound and uses ${min} min of your hours.`
+      : kept.too_large
+        ? "Not possible: the recording is over 200 MB."
+        : "No longer possible: the sound is deleted soon.",
   };
   // The choice stays while the screen refreshes; a new recording (or a new
   // way it was transcribed) starts with another way than the one used.
@@ -601,6 +626,8 @@ function renderError(v) {
   $("error-note").textContent = v.note || "";
   $("error-note").hidden = !v.note;
   $("error-retry-btn").hidden = !v.retryId;
+  $("error-here-btn").hidden = !v.hereId;
+  $("error-here-btn").onclick = () => useThisComputer(v.hereId);
   $("error-pair-btn").hidden = !v.pair;
   $("error-save-btn").hidden = !v.saveId;
   $("error-retry-btn").onclick = () => {
@@ -775,7 +802,7 @@ function settleUpload() {
   const entry = S.unsent.find((x) => x.id === id);
   const busy = S.upload && S.upload.id === id;
   if (entry && !busy && entry.last_error) {
-    mode = { error: uploadErrorView(id, entry.status === "too_large" ? "too_large" : "retry", entry.last_error) };
+    mode = { error: uploadErrorView(id, entry.status === "too_large" ? (entry.on_device ? "too_long" : "too_large") : "retry", entry.last_error) };
     render();
   }
 }
@@ -785,7 +812,11 @@ function uploadErrorView(id, kind, message) {
     return { title: "This recorder is no longer paired", message, note: "The recording is kept and uploads after you pair again.", pair: true, saveId: id };
   }
   if (kind === "too_large") {
-    return { title: "The recording is too large", message, note: "Keep it with Save a copy…", saveId: id };
+    const entry = (S.unsent || []).find((r) => r.id === id);
+    return { title: "The recording is too large for the cloud", message: entry ? tooBigText(entry) : message, hereId: entry && entry.can_go_on_device ? id : null, saveId: id };
+  }
+  if (kind === "too_long") {
+    return { title: "The recording is too long", message, note: "It stays on this computer until you delete it.", saveId: id };
   }
   if (onDevice.has(id)) {
     return { title: "Not sent yet", message, note: "The recording is kept on this computer and is tried again automatically.", retryId: id, saveId: id };
@@ -854,6 +885,8 @@ listen("upload", ({ payload: u }) => {
     const refused = u.again && u.kind !== "retry" && u.kind !== "unauthorized";
     // Transcribing again was refused: back to the meeting, with the reason.
     if (refused && mode && mode.uploading === u.id) mode = { again: u.id };
+    // Whether it can be transcribed here instead is in the new state.
+    else if (mode && mode.uploading === u.id && u.kind === "too_large") return refresh().then(settleUpload);
     else if (mode && mode.uploading === u.id) mode = { error: uploadErrorView(u.id, u.kind, u.error) };
     else if (u.kind === "unauthorized") toast("This recorder is no longer paired. Recordings are kept until you pair again.");
   }

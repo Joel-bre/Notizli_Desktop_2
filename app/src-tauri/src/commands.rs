@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use notizli_core::api::{self, ApiError};
 use notizli_core::pairing;
-use notizli_core::store::{now_unix, Meta, Method, Status};
+use notizli_core::store::{now_unix, Meta, Method, Status, CLOUD_MAX_BYTES};
 use notizli_engine::{input_devices, InputDevice, Recorder, RecorderConfig, RecorderEvent};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -77,6 +77,8 @@ pub struct UnsentView {
     on_device: bool,
     /// Already on notizli.ch, being transcribed again.
     again: bool,
+    /// Too large for the cloud, but can be transcribed on this computer.
+    can_go_on_device: bool,
 }
 
 /// A recording that is on notizli.ch and can be transcribed again.
@@ -93,6 +95,8 @@ pub struct KeptView {
     method: &'static str,
     /// Late in the day the cloud no longer has time to transcribe it.
     cloud: bool,
+    /// The sound is over the cloud's size limit.
+    too_large: bool,
     /// Why transcribing again didn't work.
     last_error: Option<String>,
 }
@@ -121,7 +125,8 @@ fn kept_views(list: &[Meta], account: Option<&str>, now: u64) -> Vec<KeptView> {
                 } else {
                     "any"
                 },
-                cloud: until > now + CLOUD_MARGIN_S,
+                cloud: until > now + CLOUD_MARGIN_S && m.size <= CLOUD_MAX_BYTES,
+                too_large: m.size > CLOUD_MAX_BYTES,
                 last_error: m.last_error.clone(),
             })
         })
@@ -191,6 +196,7 @@ pub fn get_state(app: AppHandle, state: State<'_, AppState>) -> StateView {
             .map(|m| UnsentView {
                 on_device: m.on_device(),
                 again: m.again(),
+                can_go_on_device: m.can_go_on_device(),
                 id: m.id,
                 title: m.title,
                 started_at: m.started_at,
@@ -729,10 +735,15 @@ pub fn prompt_dismiss(app: AppHandle) {
     prompt::hide(&app);
 }
 
-/// "Keep recording" in the countdown.
+/// "Keep recording" in the countdown or under "Still recording?".
 #[tauri::command]
 pub fn prompt_keep(app: AppHandle) {
-    app.state::<AppState>().watcher.lock().unwrap().stop_countdown();
+    let state = app.state::<AppState>();
+    // Under "Still recording?" a running call is still watched for its end.
+    if !prompt::current(&app).is_some_and(|v| v.still_recording()) {
+        state.watcher.lock().unwrap().stop_countdown();
+    }
+    state.long.lock().unwrap().keep();
     log::info!("keep recording");
     prompt::hide(&app);
 }
@@ -740,7 +751,9 @@ pub fn prompt_keep(app: AppHandle) {
 /// "Finish now" in the countdown.
 #[tauri::command]
 pub fn prompt_finish_now(app: AppHandle) {
-    app.state::<AppState>().watcher.lock().unwrap().stop_countdown();
+    let state = app.state::<AppState>();
+    state.watcher.lock().unwrap().stop_countdown();
+    state.long.lock().unwrap().keep();
     log::info!("finish now");
     prompt::hide(&app);
     finish_in_background(&app);
@@ -822,6 +835,18 @@ pub fn upload_now(state: State<'_, AppState>, id: Option<String>) {
     state.upload.kick.notify_one();
 }
 
+/// "Transcribe on this computer" for a recording too large for the cloud, in
+/// the language chosen in the window.
+#[tauri::command]
+pub fn use_this_computer(app: AppHandle, state: State<'_, AppState>, id: String) -> Res<()> {
+    let language = state.settings.lock().unwrap().language.clone();
+    state.store.use_this_computer(&id, &language).map_err(|e| e.to_string())?;
+    log::info!("{id} is too large for the cloud: transcribing it here ({language})");
+    changed(&app);
+    state.upload.kick.notify_one();
+    Ok(())
+}
+
 #[tauri::command]
 pub fn show_in_folder(app: AppHandle, state: State<'_, AppState>, id: Option<String>) -> Res<()> {
     let target = match id {
@@ -886,6 +911,7 @@ pub fn upload_error_view(e: &ApiError) -> (&'static str, String) {
     let kind = match e {
         ApiError::Unauthorized => "unauthorized",
         ApiError::TooLarge => "too_large",
+        ApiError::TooLong => "too_long",
         e if e.retryable() => "retry",
         _ => "rejected",
     };

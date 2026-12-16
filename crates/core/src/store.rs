@@ -19,6 +19,13 @@ use notizli_engine::webm;
 
 const KEEP_LOGS: usize = 30;
 
+/// The largest sound file the cloud takes (notizli.ch: recordingLimits.ts).
+pub const CLOUD_MAX_BYTES: u64 = 200 * 1024 * 1024;
+/// The longest meeting, and the longest text, notizli.ch keeps when the text
+/// was made on this computer (notizli.ch: browserAsr/limits.ts).
+pub const TEXT_MAX_MS: u64 = 12 * 3600 * 1000;
+pub const TEXT_MAX_CHARS: usize = 1_000_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -26,7 +33,7 @@ pub enum Status {
     Recording,
     /// Complete, waiting to be uploaded.
     Ready,
-    /// Rejected as over the server's size limit: kept, not retried.
+    /// Over a limit (the sound for the cloud, or the text): kept, not retried.
     TooLarge,
     /// The server has it; only the sound is kept, until `kept_until`.
     Sent,
@@ -107,6 +114,11 @@ impl Meta {
         self.meeting_id.is_some() && self.status != Status::Sent
     }
 
+
+    /// Too large for the cloud, but short enough to be transcribed on this computer.
+    pub fn can_go_on_device(&self) -> bool {
+        self.status == Status::TooLarge && !self.on_device() && self.duration_ms <= TEXT_MAX_MS
+    }
 
     pub fn on_device(&self) -> bool {
         self.transcribe.as_deref() == Some("device")
@@ -280,6 +292,20 @@ impl Store {
         Ok(meta)
     }
 
+    /// A recording too large for the cloud: transcribe it on this computer instead.
+    pub fn use_this_computer(&self, id: &str, language: &str) -> io::Result<()> {
+        let mut meta = self
+            .get(id)
+            .filter(|m| m.can_go_on_device() && self.audio_path(id).exists())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "this recording can't be transcribed on this computer"))?;
+        meta.set_method(Method { transcribe: Some("device".into()), language: Some(language.into()) });
+        meta.status = Status::Ready;
+        meta.attempts = 0;
+        meta.last_error = None;
+        meta.retry_after = 0;
+        self.save(&meta)
+    }
+
     /// Transcribing again was cancelled or refused: the text on notizli.ch
     /// stays, and so does the sound until its time.
     pub fn undo_again(&self, id: &str, why: Option<String>) -> io::Result<()> {
@@ -420,6 +446,34 @@ mod tests {
         assert!(s.expire(until, false, std::slice::from_ref(&m.id)).is_empty(), "busy");
         assert_eq!(s.expire(until, false, &[]), vec![m.id.clone()]);
         assert!(!s.audio_path(&m.id).exists() && s.list().is_empty());
+    }
+
+    #[test]
+    fn a_recording_too_large_for_the_cloud_can_be_transcribed_here() {
+        let (s, _) = store("large");
+        let mut m = s.create("Workshop", OffsetDateTime::now_utc()).unwrap();
+        fs::write(s.audio_path(&m.id), b"x").unwrap();
+        m.status = Status::Ready;
+        m.duration_ms = 6 * 3600 * 1000;
+        s.save(&m).unwrap();
+        assert!(s.use_this_computer(&m.id, "any").is_err(), "not refused by the cloud");
+        m.status = Status::TooLarge;
+        m.last_error = Some("too large".into());
+        m.attempts = 1;
+        s.save(&m).unwrap();
+        s.use_this_computer(&m.id, "swiss-german").unwrap();
+        let now = s.get(&m.id).unwrap();
+        assert!(now.on_device() && now.status == Status::Ready && now.last_error.is_none() && now.attempts == 0);
+        assert_eq!(now.language.as_deref(), Some("swiss-german"));
+
+        // Over 12 hours notizli.ch wouldn't take the text either.
+        m.duration_ms = TEXT_MAX_MS + 1;
+        s.save(&m).unwrap();
+        assert!(!m.can_go_on_device() && s.use_this_computer(&m.id, "any").is_err());
+        // Nor can it go the same way twice.
+        m.duration_ms = 1;
+        m.transcribe = Some("device".into());
+        assert!(!m.can_go_on_device());
     }
 
     #[test]

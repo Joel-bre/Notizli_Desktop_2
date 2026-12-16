@@ -81,12 +81,17 @@ looks at window titles, websites or sound.
   Not now, gone after 60 s, asked once per call).
 - While recording, when every call app and browser has let go for 5 s: "The
   call ended. Finishing in 60 seconds" (Finish now / Keep recording); with no
-  answer it finishes and uploads. A recording without a call never ends by
-  itself.
+  answer it finishes and uploads.
+- Any recording, with or without a call, after 4 hours: "Still recording?"
+  (Finish now / Keep recording); with no answer it finishes after 10 minutes,
+  while a call still fits the cloud's 200 MB. "Keep recording" asks again 4
+  hours later. Always on, also unpaired (`LongWatcher`).
 - It never records without a click (Swiss law requires consent).
 - Switches in the window: "Ask me to record when a call or meeting starts", "Open
   Notizli when I log in" (both on by default). Only while paired.
 - `notizli-rec calls` prints what detection sees, for checking a computer.
+- Debug builds: `NOTIZLI_FAKE_HOURS=<h>` pretends a recording started that
+  much earlier, to try "Still recording?".
 - Debug builds: `NOTIZLI_FAKE_CALL=<seconds>` pretends Zoom holds the
   microphone for that long, to try the box without a call.
 
@@ -155,6 +160,10 @@ computer only). The choice is fixed per recording when it starts.
   sends new text, or the sound for the cloud, with the `meeting_id` it
   replaces; `POST /api/public/recorder/again` is asked first, so a server
   without the feature never makes a second meeting.
+- Limits: the cloud takes 200 MB of sound (not uploaded when over it; the
+  window offers "Transcribe on this computer"), and notizli.ch keeps texts of
+  up to 12 hours or 1 million characters. Over those, the recording stays in
+  `unsent/` (status `too_large`) until the user deletes it; no retries.
 - A recording that starts while a transcription runs stops it; it starts again
   after the recording.
 - Measured on an M-series Mac: 26–46x real time (an hour of meeting in about

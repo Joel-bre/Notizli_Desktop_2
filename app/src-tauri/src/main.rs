@@ -116,6 +116,7 @@ fn main() {
             commands::not_this_meeting,
             commands::quit_app,
             commands::upload_now,
+            commands::use_this_computer,
             commands::show_in_folder,
             commands::save_copy,
             commands::discard_unsent,

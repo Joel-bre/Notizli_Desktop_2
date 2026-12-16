@@ -37,6 +37,9 @@ pub enum ApiError {
     Unauthorized,
     #[error("The recording is larger than the 200 MB Notizli accepts.")]
     TooLarge,
+    /// Text made on this computer that is over notizli.ch's limits.
+    #[error("This recording is too long for one meeting: 12 hours or about 1 million characters at most.")]
+    TooLong,
     #[error("This pairing link has expired or was already used. Start pairing again.")]
     PairingExpired,
     #[error("{0}")]
@@ -286,6 +289,7 @@ impl Api {
         let (status, msg) = read_error(resp).await;
         Err(match status {
             401 => ApiError::Unauthorized,
+            413 => ApiError::TooLong,
             400 | 403 | 404 => ApiError::BadRequest(server_detail(status, &msg)),
             _ => ApiError::Server(server_detail(status, &msg)),
         })

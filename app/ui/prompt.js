@@ -19,8 +19,13 @@ function render(v) {
     return;
   }
   let left = v.seconds;
-  const update = () => ($("question").textContent = `Finishing in ${left} ${left === 1 ? "second" : "seconds"}`);
-  $("title").textContent = "The call ended.";
+  const long = v.mode === "still_recording";
+  const time = () => {
+    if (left > 60) return `${Math.ceil(left / 60)} minutes`;
+    return `${left} ${left === 1 ? "second" : "seconds"}`;
+  };
+  const update = () => ($("question").textContent = long ? `${v.hours} hours so far. Finishing in ${time()}` : `Finishing in ${time()}`);
+  $("title").textContent = long ? "Still recording?" : "The call ended.";
   update();
   tick = setInterval(() => {
     left = Math.max(0, left - 1);

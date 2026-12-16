@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use notizli_core::api::{self, ApiError, UploadMeta};
-use notizli_core::store::{now_unix, Status};
+use notizli_core::store::{now_unix, Status, CLOUD_MAX_BYTES, TEXT_MAX_CHARS, TEXT_MAX_MS};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::commands::{changed, retry_later, upload_error_view};
@@ -60,6 +60,9 @@ async fn upload_one(app: &AppHandle, token: &str, id: String) -> bool {
     let Some(meta) = state.store.get(&id) else { return true };
     let path = state.store.audio_path(&id);
     let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(meta.size);
+    if total > CLOUD_MAX_BYTES {
+        return settle(app, id, meta, Err(ApiError::TooLarge)); // without uploading it first
+    }
     *state.upload.current.lock().unwrap() = Some(id.clone());
     state.upload.total.store(total, Ordering::Relaxed);
     state.upload.sent.store(0, Ordering::Relaxed);
@@ -98,6 +101,10 @@ async fn upload_one(app: &AppHandle, token: &str, id: String) -> bool {
 async fn send_text(app: &AppHandle, token: &str, id: String) -> bool {
     let state = app.state::<AppState>();
     let Some(mut meta) = state.store.get(&id) else { return true };
+    if meta.duration_ms > TEXT_MAX_MS {
+        crate::local::drop_live(&state, &id);
+        return settle(app, id, meta, Err(ApiError::TooLong)); // without hours of transcribing
+    }
     let saved = state.store.transcript_path(&id);
     let transcript: serde_json::Value = match std::fs::read(&saved).ok().and_then(|d| serde_json::from_slice(&d).ok()) {
         Some(t) => t,
@@ -132,6 +139,9 @@ async fn send_text(app: &AppHandle, token: &str, id: String) -> bool {
             }
         }
     };
+    if crate::local::chars(&transcript) > TEXT_MAX_CHARS {
+        return settle(app, id, meta, Err(ApiError::TooLong));
+    }
     *state.upload.current.lock().unwrap() = Some(id.clone());
     state.upload.total.store(0, Ordering::Relaxed);
     state.upload.sent.store(0, Ordering::Relaxed);
@@ -178,7 +188,7 @@ fn settle(app: &AppHandle, id: String, mut meta: notizli_core::store::Meta, resu
                     let _ = state.set_token(None);
                     state.update_settings(|s| s.paired_email = None);
                 }
-                ApiError::TooLarge => {
+                ApiError::TooLarge | ApiError::TooLong => {
                     meta.status = Status::TooLarge;
                     meta.last_error = Some(message.clone());
                     let _ = state.store.save(&meta);

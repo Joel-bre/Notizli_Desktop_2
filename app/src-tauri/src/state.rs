@@ -9,7 +9,7 @@ use std::time::Instant;
 use notizli_core::account::{self, Settings, SettingsFile};
 use notizli_core::api::{Api, PairPreview};
 use notizli_core::store::{Meta, Store};
-use notizli_engine::{CallWatcher, Recorder};
+use notizli_engine::{CallWatcher, LongWatcher, Recorder};
 use serde::Serialize;
 
 pub struct AppState {
@@ -26,6 +26,8 @@ pub struct AppState {
     pub upload: UploadState,
     /// Call detection: when to ask "Record this call?" (see detect.rs).
     pub watcher: Mutex<CallWatcher>,
+    /// When to ask "Still recording?" (see detect.rs).
+    pub long: Mutex<LongWatcher>,
     /// The user's upcoming meetings, in memory only (see calendar.rs).
     pub calendar: crate::calendar::CalendarState,
     /// Transcription on this computer (see local.rs).
@@ -86,6 +88,7 @@ impl AppState {
             pair: Mutex::new(None),
             upload: UploadState::default(),
             watcher: Mutex::new(CallWatcher::default()),
+            long: Mutex::new(LongWatcher::default()),
             calendar: Default::default(),
             local: Default::default(),
         })
